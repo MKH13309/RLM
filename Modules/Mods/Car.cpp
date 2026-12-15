@@ -298,8 +298,7 @@ namespace
 			wTrans.Z -= cfg.suspension * wheelCompensate;
 
 			FRotator wRot = wheelBase[i].rotation;
-			const bool isRightWheel = (i == 1 || i == 3);
-			wRot.Roll += isRightWheel ? -camberUnits : camberUnits;
+			wRot.Roll += camberUnits;
 
 			WritePrimitiveTransform(w, wRot, wTrans, wScale3D);
 		}
