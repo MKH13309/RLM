@@ -204,6 +204,10 @@ void EventsComponent::DetachDetour()
 {
 	if (IsDetoured())
 	{
+		for (int i = 0; i < 10 && CameraMod::IsRestorePending(); ++i)
+		{
+			Sleep(5);
+		}
 		MH_DisableHook(MH_ALL_HOOKS);
 		Detoured = false;
 		ProcessEvent = nullptr;
@@ -395,6 +399,8 @@ void EventsComponent::Initialize()
 	{
 		HookEventPre("Function TAGame.GFxData_MainMenu_TA.MainMenuAdded", &Hooks::GFxDataMainMenuAdded);
 	}
+
+	CameraMod::Initialize();
 
 	Console.Write(GetNameFormatted() + std::to_string(PreHookedEvents.size()) + " Pre-Hook(s) Initialized!");
 	Console.Write(GetNameFormatted() + std::to_string(PostHookedEvents.size()) + " Post-Hook(s) Initialized!");

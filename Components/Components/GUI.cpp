@@ -452,6 +452,7 @@ void GUIComponent::InitMainTab()
 	ImGui::Separator();
 	if (ImGui::Button("Unhook & Unload"))
 	{
+		CameraMod::PrepareUnload();
 		g_unloadRequested.store(true);
 	}
 }
@@ -484,8 +485,9 @@ void GUIComponent::Render()
 					InitMainTab();
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Features"))
+				if (ImGui::BeginTabItem("Camera"))
 				{
+					CameraMod::RenderTab();
 					ImGui::EndTabItem();
 				}
 				ImGui::EndTabBar();
