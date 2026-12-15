@@ -1,0 +1,32 @@
+# Build outputs
+build-mingw/
+build-tools/
+build/
+out/
+bin/
+obj/
+x64/
+Debug/
+Release/
+*.dll
+*.exe
+*.lib
+*.pdb
+*.exp
+*.ilk
+*.obj
+*.o
+
+# Logs & runtime dumps
+*.log
+NameDump.txt
+ObjectDump.txt
+*.dmp
+
+# Editor & IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
