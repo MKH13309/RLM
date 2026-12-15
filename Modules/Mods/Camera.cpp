@@ -312,7 +312,7 @@ void CameraMod::RenderTab()
 	bool triggerReset = false;
 	bool triggerSync = false;
 
-	changed |= ImGui::Checkbox("Override Camera", &uiState.enabled);
+	changed |= ImGui::Checkbox("Override", &uiState.enabled);
 	ImGui::SameLine();
 	if (ImGui::Button("Reset"))
 	{
@@ -328,11 +328,11 @@ void CameraMod::RenderTab()
 	}
 
 	ImGui::Separator();
-	ImGui::PushItemWidth(220.0f);
+	ImGui::PushItemWidth(190.0f);
 
 	changed |= ImGui::SliderFloat("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
 	ImGui::SameLine();
-	changed |= ImGui::Checkbox("Lock FOV", &uiState.lockFov);
+	changed |= ImGui::Checkbox("Lock", &uiState.lockFov);
 
 	for (const SliderSpec& spec : kCameraSliders)
 	{
@@ -340,20 +340,6 @@ void CameraMod::RenderTab()
 	}
 
 	ImGui::PopItemWidth();
-	ImGui::Separator();
-
-	if (!hasCam)
-	{
-		ImGui::TextDisabled("Camera status: waiting for tick");
-	}
-	else if (isGameCam && hasProfile)
-	{
-		ImGui::TextDisabled("Camera status: live in-game profile");
-	}
-	else
-	{
-		ImGui::TextDisabled("Camera status: menu (FOV only)");
-	}
 
 	if (changed || triggerReset || triggerSync)
 	{

@@ -400,59 +400,34 @@ static void SyncFullscreenInput(ImGuiIO& io)
 
 void DefaultImGuiStyle()
 {
+	static bool s_styled = false;
+	if (s_styled)
+	{
+		return;
+	}
+	s_styled = true;
+
+	ImGui::StyleColorsDark();
 	ImGuiStyle& style = ImGui::GetStyle();
-
-	style.Alpha = 0.96f;
-	style.WindowPadding = ImVec2(12.0f, 10.0f);
-	style.WindowRounding = 4.0f;
+	style.WindowPadding = ImVec2(8.0f, 8.0f);
+	style.FramePadding = ImVec2(4.0f, 3.0f);
+	style.ItemSpacing = ImVec2(6.0f, 4.0f);
+	style.WindowRounding = 0.0f;
+	style.FrameRounding = 0.0f;
+	style.TabRounding = 0.0f;
+	style.GrabRounding = 0.0f;
 	style.WindowBorderSize = 1.0f;
-	style.WindowTitleAlign = ImVec2(0.5f, 0.5f);
-	style.FramePadding = ImVec2(8.0f, 5.0f);
-	style.FrameRounding = 3.0f;
-	style.ItemSpacing = ImVec2(8.0f, 6.0f);
-	style.TabRounding = 3.0f;
-
-	style.Colors[ImGuiCol_Text] = ImVec4(0.95f, 0.96f, 0.98f, 1.0f);
-	style.Colors[ImGuiCol_TextDisabled] = ImVec4(0.58f, 0.60f, 0.65f, 1.0f);
-	style.Colors[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.10f, 0.12f, 0.96f);
-	style.Colors[ImGuiCol_ChildBg] = ImVec4(0.12f, 0.13f, 0.16f, 1.0f);
-	style.Colors[ImGuiCol_Border] = ImVec4(0.24f, 0.27f, 0.34f, 1.0f);
-	style.Colors[ImGuiCol_FrameBg] = ImVec4(0.16f, 0.18f, 0.22f, 1.0f);
-	style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.15f, 0.45f, 0.85f, 0.80f);
-	style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.10f, 0.38f, 0.78f, 1.0f);
-	style.Colors[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.08f, 0.10f, 1.0f);
-	style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.10f, 0.32f, 0.64f, 1.0f);
-	style.Colors[ImGuiCol_Button] = ImVec4(0.16f, 0.19f, 0.24f, 1.0f);
-	style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.18f, 0.50f, 0.90f, 1.0f);
-	style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.12f, 0.40f, 0.78f, 1.0f);
-	style.Colors[ImGuiCol_Tab] = ImVec4(0.13f, 0.15f, 0.19f, 1.0f);
-	style.Colors[ImGuiCol_TabHovered] = ImVec4(0.18f, 0.50f, 0.90f, 1.0f);
-	style.Colors[ImGuiCol_TabActive] = ImVec4(0.12f, 0.42f, 0.80f, 1.0f);
 }
 
 void GUIComponent::InitMainTab()
 {
-	ImGui::Text("Rocket League Mod (RLM) - v1.0.0");
-	ImGui::TextDisabled("Press [Insert] to show/hide this window.");
-	ImGui::Separator();
-
-	ImGui::Text("Runtime Status");
-	ImGui::BulletText("ProcessEvent Hook: %s", EventsComponent::IsDetoured() ? "Active" : "Inactive");
-	ImGui::BulletText("DX11 Present Frames: %llu", static_cast<unsigned long long>(g_presentFrames.load()));
-	ImGui::BulletText("Viewport Size: %d x %d", GUI.DisplayX, GUI.DisplayY);
-	if (GNames)
-	{
-		ImGui::BulletText("GNames: 0x%p (count: %d)", static_cast<void*>(GNames), GNames->size());
-	}
-	if (GObjects)
-	{
-		ImGui::BulletText("GObjects: 0x%p (count: %d)", static_cast<void*>(GObjects), GObjects->size());
-	}
-
+	ImGui::Text("RLM v1.0");
+	ImGui::TextDisabled("Insert: toggle menu");
 	ImGui::Separator();
 	if (ImGui::Button("Unhook & Unload"))
 	{
 		CameraMod::PrepareUnload();
+		CarMod::PrepareUnload();
 		g_unloadRequested.store(true);
 	}
 }
@@ -475,19 +450,24 @@ void GUIComponent::Render()
 
 	if (IsOpen)
 	{
-		ImGui::SetNextWindowSize(ImVec2(520.0f, 340.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(340.0f, 270.0f), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse))
 		{
 			if (ImGui::BeginTabBar("RLM_Tabs", ImGuiTabBarFlags_None))
 			{
-				if (ImGui::BeginTabItem("Overview"))
-				{
-					InitMainTab();
-					ImGui::EndTabItem();
-				}
 				if (ImGui::BeginTabItem("Camera"))
 				{
 					CameraMod::RenderTab();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Car"))
+				{
+					CarMod::RenderTab();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Misc"))
+				{
+					InitMainTab();
 					ImGui::EndTabItem();
 				}
 				ImGui::EndTabBar();

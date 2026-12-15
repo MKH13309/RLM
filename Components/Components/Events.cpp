@@ -204,7 +204,7 @@ void EventsComponent::DetachDetour()
 {
 	if (IsDetoured())
 	{
-		for (int i = 0; i < 10 && CameraMod::IsRestorePending(); ++i)
+		for (int i = 0; i < 10 && (CameraMod::IsRestorePending() || CarMod::IsRestorePending()); ++i)
 		{
 			Sleep(5);
 		}
@@ -401,6 +401,7 @@ void EventsComponent::Initialize()
 	}
 
 	CameraMod::Initialize();
+	CarMod::Initialize();
 
 	Console.Write(GetNameFormatted() + std::to_string(PreHookedEvents.size()) + " Pre-Hook(s) Initialized!");
 	Console.Write(GetNameFormatted() + std::to_string(PostHookedEvents.size()) + " Post-Hook(s) Initialized!");
