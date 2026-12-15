@@ -12,10 +12,12 @@
 #include "../ImGui/imgui_stdlib.h"
 
 typedef HRESULT(__stdcall* Present)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
+typedef HRESULT(__stdcall* ResizeBuffers)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
 typedef LRESULT(CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 Present oPresent = nullptr;
+ResizeBuffers oResizeBuffers = nullptr;
 HWND window = NULL;
 WNDPROC oWndProc = nullptr;
 ID3D11Device* pDevice = NULL;
@@ -32,6 +34,31 @@ static std::atomic<int> g_inPresent{ 0 };
 static std::atomic<bool> g_unloadRequested{ false };
 static std::atomic<bool> g_unloading{ false };
 static std::atomic<bool> g_wndProcRestored{ false };
+static UINT g_backBufferWidth = 0;
+static UINT g_backBufferHeight = 0;
+
+static void CreateRenderTarget(IDXGISwapChain* pSwapChain)
+{
+	if (mainRenderTargetView)
+	{
+		mainRenderTargetView->Release();
+		mainRenderTargetView = NULL;
+	}
+
+	ID3D11Texture2D* pBackBuffer = nullptr;
+	if (SUCCEEDED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<LPVOID*>(&pBackBuffer))) && pBackBuffer)
+	{
+		D3D11_TEXTURE2D_DESC desc{};
+		pBackBuffer->GetDesc(&desc);
+		g_backBufferWidth = desc.Width;
+		g_backBufferHeight = desc.Height;
+		if (pDevice)
+		{
+			pDevice->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
+		}
+		pBackBuffer->Release();
+	}
+}
 
 static void RestoreWndProcOnce()
 {
@@ -97,6 +124,42 @@ static DWORD WINAPI UnloadThreadProc(LPVOID param)
 	return 0;
 }
 
+HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
+{
+	if (g_unloading.load() || !oResizeBuffers)
+	{
+		return oResizeBuffers ? oResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags) : S_OK;
+	}
+
+	if (mainRenderTargetView)
+	{
+		mainRenderTargetView->Release();
+		mainRenderTargetView = NULL;
+	}
+	if (g_imguiInit)
+	{
+		ImGui_ImplDX11_InvalidateDeviceObjects();
+	}
+
+	HRESULT hr = oResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+
+	if (SUCCEEDED(hr) && g_imguiInit)
+	{
+		DXGI_SWAP_CHAIN_DESC sd{};
+		if (SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow && sd.OutputWindow != window)
+		{
+			RestoreWndProcOnce();
+			window = sd.OutputWindow;
+			g_wndProcRestored.store(false);
+			oWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtr(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(GUIComponent::WndProc)));
+		}
+		CreateRenderTarget(pSwapChain);
+		ImGui_ImplDX11_CreateDeviceObjects();
+	}
+
+	return hr;
+}
+
 HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
 {
 	struct PresentGuard
@@ -120,12 +183,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 			pSwapChain->GetDesc(&sd);
 			window = sd.OutputWindow;
 
-			ID3D11Texture2D* pBackBuffer = nullptr;
-			if (SUCCEEDED(pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<LPVOID*>(&pBackBuffer))) && pBackBuffer)
-			{
-				pDevice->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
-				pBackBuffer->Release();
-			}
+			CreateRenderTarget(pSwapChain);
 
 			g_wndProcRestored.store(false);
 			oWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtr(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(GUIComponent::WndProc)));
@@ -137,6 +195,10 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 		{
 			return oPresent(pSwapChain, SyncInterval, Flags);
 		}
+	}
+	else if (!mainRenderTargetView)
+	{
+		CreateRenderTarget(pSwapChain);
 	}
 
 	const uint64_t frame = ++g_presentFrames;
@@ -179,13 +241,14 @@ DWORD WINAPI GuiHookThread()
 		const kiero::Status::Enum initStatus = kiero::init(kiero::RenderType::D3D11);
 		if (initStatus == kiero::Status::Success || initStatus == kiero::Status::AlreadyInitializedError)
 		{
-			const kiero::Status::Enum bindStatus = kiero::bind(8, reinterpret_cast<void**>(&oPresent), reinterpret_cast<void*>(hkPresent));
-			if (bindStatus == kiero::Status::Success)
+			const kiero::Status::Enum bindPresent = kiero::bind(8, reinterpret_cast<void**>(&oPresent), reinterpret_cast<void*>(hkPresent));
+			const kiero::Status::Enum bindResize = kiero::bind(13, reinterpret_cast<void**>(&oResizeBuffers), reinterpret_cast<void*>(hkResizeBuffers));
+			if (bindPresent == kiero::Status::Success)
 			{
-				Console.Success("[RLM GUI] Bound IDXGISwapChain::Present (index 8) at " + Format::ToHex(reinterpret_cast<void*>(kiero::getMethodsTable()[8])) + ".");
+				Console.Success("[RLM GUI] Bound IDXGISwapChain::Present (index 8) at " + Format::ToHex(reinterpret_cast<void*>(kiero::getMethodsTable()[8])) + (bindResize == kiero::Status::Success ? " and ResizeBuffers (index 13)." : "."));
 				return TRUE;
 			}
-			Console.Error("[RLM GUI] kiero::bind(8) failed with status " + std::to_string(static_cast<int>(bindStatus)));
+			Console.Error("[RLM GUI] kiero::bind(8) failed with status " + std::to_string(static_cast<int>(bindPresent)));
 			return FALSE;
 		}
 		Sleep(250);
@@ -239,6 +302,8 @@ void GUIComponent::InitImGui()
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
 	io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 	io.IniFilename = nullptr;
 	ImGui_ImplWin32_Init(window);
 	ImGui_ImplDX11_Init(pDevice, pContext);
@@ -254,21 +319,83 @@ LRESULT __stdcall GUIComponent::WndProc(const HWND hWnd, UINT uMsg, WPARAM wPara
 	if (uMsg == WM_KEYUP && wParam == VK_INSERT)
 	{
 		GUI.IsOpen = !GUI.IsOpen;
+		if (GUI.IsOpen)
+		{
+			ClipCursor(nullptr);
+		}
 		return TRUE;
 	}
 
-	ImGuiIO& io = ImGui::GetIO();
 	ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
-	if (GUI.IsOpen && io.WantCaptureMouse &&
-		(uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONUP ||
-		 uMsg == WM_RBUTTONDOWN || uMsg == WM_RBUTTONUP ||
-		 uMsg == WM_MBUTTONDOWN || uMsg == WM_MBUTTONUP ||
-		 uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEMOVE))
+
+	if (GUI.IsOpen)
 	{
-		return TRUE;
+		if (uMsg == WM_INPUT ||
+			uMsg == WM_SETCURSOR ||
+			(uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST) ||
+			uMsg == WM_NCMOUSEMOVE ||
+			uMsg == WM_KEYDOWN ||
+			uMsg == WM_KEYUP ||
+			uMsg == WM_CHAR ||
+			uMsg == WM_SYSKEYDOWN ||
+			uMsg == WM_SYSKEYUP)
+		{
+			return TRUE;
+		}
 	}
 
 	return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
+}
+
+static void SyncFullscreenInput(ImGuiIO& io)
+{
+	static bool s_prevL = false;
+	static bool s_prevR = false;
+
+	if (!GUI.IsOpen || !window || !IsWindowVisible(window) || IsIconic(window))
+	{
+		s_prevL = false;
+		s_prevR = false;
+		return;
+	}
+
+	ClipCursor(nullptr);
+
+	RECT rc{};
+	GetClientRect(window, &rc);
+	const float clientW = static_cast<float>(rc.right - rc.left);
+	const float clientH = static_cast<float>(rc.bottom - rc.top);
+
+	if (g_backBufferWidth > 0 && g_backBufferHeight > 0)
+	{
+		io.DisplaySize = ImVec2(static_cast<float>(g_backBufferWidth), static_cast<float>(g_backBufferHeight));
+	}
+
+	POINT pt{};
+	if (GetCursorPos(&pt) && ScreenToClient(window, &pt))
+	{
+		float mx = static_cast<float>(pt.x);
+		float my = static_cast<float>(pt.y);
+		if (clientW > 0.0f && clientH > 0.0f && g_backBufferWidth > 0 && g_backBufferHeight > 0)
+		{
+			mx *= static_cast<float>(g_backBufferWidth) / clientW;
+			my *= static_cast<float>(g_backBufferHeight) / clientH;
+		}
+		io.AddMousePosEvent(mx, my);
+	}
+
+	const bool currL = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	const bool currR = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+	if (currL != s_prevL)
+	{
+		s_prevL = currL;
+		io.AddMouseButtonEvent(0, currL);
+	}
+	if (currR != s_prevR)
+	{
+		s_prevR = currR;
+		io.AddMouseButtonEvent(1, currR);
+	}
 }
 
 void DefaultImGuiStyle()
@@ -333,11 +460,14 @@ void GUIComponent::Render()
 {
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
+
+	ImGuiIO& io = ImGui::GetIO();
+	SyncFullscreenInput(io);
+
 	ImGui::NewFrame();
 
 	DefaultImGuiStyle();
 
-	ImGuiIO& io = ImGui::GetIO();
 	GUI.DisplayX = static_cast<int>(io.DisplaySize.x);
 	GUI.DisplayY = static_cast<int>(io.DisplaySize.y);
 	io.MouseDrawCursor = IsOpen;
