@@ -473,35 +473,51 @@ void CameraMod::RenderTab()
 	bool triggerReset = false;
 	bool triggerSync = false;
 
-	changed |= ImGui::Checkbox("Override", &uiState.enabled);
-	ImGui::SameLine();
-	if (ImGui::Button("Reset"))
+	const float leftW = GUIComponent::HalfColumnWidth();
+
+	if (GUIComponent::BeginCard("##cam_ctrl", "Control", leftW, 0.0f))
 	{
-		triggerReset = true;
-	}
-	if (hasProfile)
-	{
-		ImGui::SameLine();
-		if (ImGui::Button("Sync"))
+		changed |= ImGui::Checkbox("Override", &uiState.enabled);
+		changed |= ImGui::Checkbox("Lock FOV", &uiState.lockFov);
+		ImGui::Separator();
+		ImGui::PushItemWidth(GUIComponent::SliderWidth(45.0f));
+		changed |= ImGui::SliderFloat("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
+		ImGui::PopItemWidth();
+		ImGui::Separator();
+		ImGui::Spacing();
+
+		if (hasProfile)
 		{
-			triggerSync = true;
+			const float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+			if (ImGui::Button("Reset", ImVec2(btnW, 26.0f)))
+			{
+				triggerReset = true;
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Sync", ImVec2(-1.0f, 26.0f)))
+			{
+				triggerSync = true;
+			}
+		}
+		else if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
+		{
+			triggerReset = true;
 		}
 	}
+	GUIComponent::EndCard();
 
-	ImGui::Separator();
-	const float avail = ImGui::GetContentRegionAvail().x;
-	const float itemWidth = (avail - 125.0f > 60.0f) ? (avail - 125.0f) : 60.0f;
-	ImGui::PushItemWidth(itemWidth);
+	ImGui::SameLine();
 
-	changed |= ImGui::SliderFloat("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
-
-	for (const SliderSpec& spec : kCameraSliders)
+	if (GUIComponent::BeginCard("##cam_profile", "Camera Profile", 0.0f, 0.0f))
 	{
-		changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
+		ImGui::PushItemWidth(GUIComponent::SliderWidth(115.0f));
+		for (const SliderSpec& spec : kCameraSliders)
+		{
+			changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
+		}
+		ImGui::PopItemWidth();
 	}
-
-	ImGui::PopItemWidth();
-	changed |= ImGui::Checkbox("Lock FOV", &uiState.lockFov);
+	GUIComponent::EndCard();
 
 	if (changed || triggerReset || triggerSync)
 	{

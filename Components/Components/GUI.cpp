@@ -409,28 +409,116 @@ void DefaultImGuiStyle()
 
 	ImGui::StyleColorsDark();
 	ImGuiStyle& style = ImGui::GetStyle();
-	style.WindowPadding = ImVec2(8.0f, 8.0f);
-	style.FramePadding = ImVec2(4.0f, 3.0f);
-	style.ItemSpacing = ImVec2(6.0f, 4.0f);
-	style.WindowRounding = 0.0f;
-	style.FrameRounding = 0.0f;
-	style.TabRounding = 0.0f;
-	style.GrabRounding = 0.0f;
+	style.WindowPadding = ImVec2(12.0f, 12.0f);
+	style.FramePadding = ImVec2(7.0f, 4.0f);
+	style.ItemSpacing = ImVec2(8.0f, 6.0f);
+	style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+	style.WindowRounding = 5.0f;
+	style.ChildRounding = 4.0f;
+	style.FrameRounding = 3.0f;
+	style.TabRounding = 3.0f;
+	style.GrabRounding = 2.0f;
+	style.ScrollbarRounding = 3.0f;
 	style.WindowBorderSize = 1.0f;
+	style.ChildBorderSize = 1.0f;
+	style.FrameBorderSize = 0.0f;
+	style.SeparatorTextBorderSize = 1.0f;
+	style.SeparatorTextAlign = ImVec2(0.0f, 0.5f);
+	style.SeparatorTextPadding = ImVec2(0.0f, 4.0f);
+
+	ImVec4* colors = style.Colors;
+	colors[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.93f, 1.00f);
+	colors[ImGuiCol_TextDisabled] = ImVec4(0.52f, 0.52f, 0.58f, 1.00f);
+	colors[ImGuiCol_WindowBg] = ImVec4(0.067f, 0.067f, 0.082f, 0.98f);
+	colors[ImGuiCol_ChildBg] = ImVec4(0.098f, 0.098f, 0.118f, 1.00f);
+	colors[ImGuiCol_PopupBg] = ImVec4(0.090f, 0.090f, 0.110f, 0.98f);
+	colors[ImGuiCol_Border] = ImVec4(0.21f, 0.21f, 0.25f, 1.00f);
+	colors[ImGuiCol_FrameBg] = ImVec4(0.145f, 0.145f, 0.175f, 1.00f);
+	colors[ImGuiCol_FrameBgHovered] = ImVec4(0.195f, 0.195f, 0.235f, 1.00f);
+	colors[ImGuiCol_FrameBgActive] = ImVec4(0.245f, 0.245f, 0.295f, 1.00f);
+	colors[ImGuiCol_TitleBg] = ImVec4(0.055f, 0.055f, 0.070f, 1.00f);
+	colors[ImGuiCol_TitleBgActive] = ImVec4(0.055f, 0.055f, 0.070f, 1.00f);
+	colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.055f, 0.055f, 0.070f, 1.00f);
+	colors[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.07f, 0.09f, 0.60f);
+	colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.24f, 0.24f, 0.29f, 1.00f);
+	colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.32f, 0.32f, 0.38f, 1.00f);
+	colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.40f, 0.40f, 0.48f, 1.00f);
+	colors[ImGuiCol_CheckMark] = ImVec4(0.78f, 0.82f, 0.94f, 1.00f);
+	colors[ImGuiCol_SliderGrab] = ImVec4(0.56f, 0.60f, 0.72f, 1.00f);
+	colors[ImGuiCol_SliderGrabActive] = ImVec4(0.78f, 0.82f, 0.94f, 1.00f);
+	colors[ImGuiCol_Button] = ImVec4(0.16f, 0.16f, 0.20f, 1.00f);
+	colors[ImGuiCol_ButtonHovered] = ImVec4(0.23f, 0.23f, 0.28f, 1.00f);
+	colors[ImGuiCol_ButtonActive] = ImVec4(0.28f, 0.28f, 0.34f, 1.00f);
+	colors[ImGuiCol_Header] = ImVec4(0.19f, 0.19f, 0.24f, 1.00f);
+	colors[ImGuiCol_HeaderHovered] = ImVec4(0.25f, 0.25f, 0.31f, 1.00f);
+	colors[ImGuiCol_HeaderActive] = ImVec4(0.30f, 0.30f, 0.37f, 1.00f);
+	colors[ImGuiCol_Separator] = ImVec4(0.22f, 0.22f, 0.26f, 1.00f);
+	colors[ImGuiCol_SeparatorHovered] = ImVec4(0.35f, 0.35f, 0.42f, 1.00f);
+	colors[ImGuiCol_SeparatorActive] = ImVec4(0.45f, 0.45f, 0.54f, 1.00f);
+	colors[ImGuiCol_ResizeGrip] = ImVec4(0.28f, 0.28f, 0.34f, 0.45f);
+	colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.45f, 0.45f, 0.54f, 0.75f);
+	colors[ImGuiCol_ResizeGripActive] = ImVec4(0.65f, 0.68f, 0.78f, 0.95f);
+}
+
+float GUIComponent::HalfColumnWidth()
+{
+	const float avail = ImGui::GetContentRegionAvail().x;
+	const float spacing = ImGui::GetStyle().ItemSpacing.x;
+	const float half = (avail - spacing) * 0.5f;
+	return (half > 140.0f) ? half : 140.0f;
+}
+
+float GUIComponent::SliderWidth(float labelReserve)
+{
+	const float avail = ImGui::GetContentRegionAvail().x;
+	const float w = avail - labelReserve;
+	return (w > 70.0f) ? w : 70.0f;
+}
+
+bool GUIComponent::BeginCard(const char* id, const char* title, float width, float height)
+{
+	const bool open = ImGui::BeginChild(id, ImVec2(width, height), true);
+	if (open && title && title[0] != '\0')
+	{
+		ImGui::SeparatorText(title);
+		ImGui::Spacing();
+	}
+	return open;
+}
+
+void GUIComponent::EndCard()
+{
+	ImGui::EndChild();
 }
 
 void GUIComponent::InitMainTab()
 {
-	ImGui::Text("RLM v1.0");
-	ImGui::TextDisabled("Insert: toggle menu");
-	ImGui::Separator();
-	if (ImGui::Button("Unhook & Unload", ImVec2(-1.0f, 0.0f)))
+	const float leftW = HalfColumnWidth();
+
+	if (BeginCard("##misc_controls", "Mod Controls", leftW, 0.0f))
 	{
-		CameraMod::PrepareUnload();
-		CarMod::PrepareUnload();
-		PaintMod::PrepareUnload();
-		g_unloadRequested.store(true);
+		ImGui::Text("RLM v1.0");
+		ImGui::TextDisabled("Toggle key: Insert");
+		ImGui::Separator();
+		ImGui::Spacing();
+		if (ImGui::Button("Unhook & Unload", ImVec2(-1.0f, 30.0f)))
+		{
+			CameraMod::PrepareUnload();
+			CarMod::PrepareUnload();
+			PaintMod::PrepareUnload();
+			g_unloadRequested.store(true);
+		}
 	}
+	EndCard();
+
+	ImGui::SameLine();
+
+	if (BeginCard("##misc_session", "Session", 0.0f, 0.0f))
+	{
+		ImGui::Text("Viewport: %ux%u", g_backBufferWidth, g_backBufferHeight);
+		ImGui::Text("Rendered Frames: %llu", static_cast<unsigned long long>(g_presentFrames.load()));
+	}
+	EndCard();
 }
 
 void GUIComponent::Render()
@@ -451,33 +539,67 @@ void GUIComponent::Render()
 
 	if (IsOpen)
 	{
-		ImGui::SetNextWindowSizeConstraints(ImVec2(260.0f, 180.0f), ImVec2(1600.0f, 1000.0f));
-		ImGui::SetNextWindowSize(ImVec2(340.0f, 270.0f), ImGuiCond_FirstUseEver);
-		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse))
+		static int s_activeTab = 0;
+		const char* tabLabels[] = { "Camera", "Car", "Loadout", "Misc" };
+
+		ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f, 340.0f), ImVec2(1600.0f, 1000.0f));
+		ImGui::SetNextWindowSize(ImVec2(720.0f, 430.0f), ImGuiCond_FirstUseEver);
+		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 		{
-			if (ImGui::BeginTabBar("RLM_Tabs", ImGuiTabBarFlags_None))
+			const ImGuiStyle& style = ImGui::GetStyle();
+			const int tabCount = 4;
+			const float availW = ImGui::GetContentRegionAvail().x;
+			const float tabW = (availW - style.ItemSpacing.x * static_cast<float>(tabCount - 1)) / static_cast<float>(tabCount);
+			const float btnW = (tabW > 60.0f) ? tabW : 60.0f;
+
+			for (int i = 0; i < tabCount; ++i)
 			{
-				if (ImGui::BeginTabItem("Camera"))
+				if (i > 0)
 				{
-					CameraMod::RenderTab();
-					ImGui::EndTabItem();
+					ImGui::SameLine();
 				}
-				if (ImGui::BeginTabItem("Car"))
+
+				const bool selected = (s_activeTab == i);
+				ImGui::PushStyleColor(
+					ImGuiCol_Button,
+					selected ? ImVec4(0.24f, 0.25f, 0.32f, 1.00f) : ImVec4(0.11f, 0.11f, 0.135f, 1.00f));
+				ImGui::PushStyleColor(
+					ImGuiCol_ButtonHovered,
+					selected ? ImVec4(0.28f, 0.29f, 0.37f, 1.00f) : ImVec4(0.17f, 0.17f, 0.21f, 1.00f));
+				ImGui::PushStyleColor(
+					ImGuiCol_ButtonActive,
+					ImVec4(0.32f, 0.33f, 0.42f, 1.00f));
+				ImGui::PushStyleColor(
+					ImGuiCol_Text,
+					selected ? ImVec4(0.96f, 0.96f, 0.98f, 1.00f) : ImVec4(0.68f, 0.68f, 0.74f, 1.00f));
+
+				if (ImGui::Button(tabLabels[i], ImVec2(btnW, 28.0f)))
 				{
-					CarMod::RenderTab();
-					ImGui::EndTabItem();
+					s_activeTab = i;
 				}
-				if (ImGui::BeginTabItem("Loadout"))
-				{
-					PaintMod::RenderTab();
-					ImGui::EndTabItem();
-				}
-				if (ImGui::BeginTabItem("Misc"))
-				{
-					InitMainTab();
-					ImGui::EndTabItem();
-				}
-				ImGui::EndTabBar();
+
+				ImGui::PopStyleColor(4);
+			}
+
+			ImGui::Spacing();
+			ImGui::Separator();
+			ImGui::Spacing();
+
+			if (s_activeTab == 0)
+			{
+				CameraMod::RenderTab();
+			}
+			else if (s_activeTab == 1)
+			{
+				CarMod::RenderTab();
+			}
+			else if (s_activeTab == 2)
+			{
+				PaintMod::RenderTab();
+			}
+			else
+			{
+				InitMainTab();
 			}
 		}
 		ImGui::End();

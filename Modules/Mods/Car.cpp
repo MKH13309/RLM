@@ -883,33 +883,43 @@ void CarMod::RenderTab()
 	bool changed = false;
 	bool triggerReset = false;
 
-	changed |= ImGui::Checkbox("Enable", &uiState.enabled);
+	const float leftW = GUIComponent::HalfColumnWidth();
+
+	if (GUIComponent::BeginCard("##car_opts", "Options", leftW, 0.0f))
+	{
+		changed |= ImGui::Checkbox("Enable", &uiState.enabled);
+		ImGui::Separator();
+		changed |= ImGui::Checkbox("180 Flip", &uiState.turn180);
+		changed |= ImGui::Checkbox("Hide Wheels", &uiState.hideWheels);
+		changed |= ImGui::Checkbox("Spin", &uiState.spinCar);
+		ImGui::Separator();
+		ImGui::PushItemWidth(GUIComponent::SliderWidth(85.0f));
+		changed |= ImGui::SliderFloat("Spin Speed", &uiState.spinSpeed, 30.0f, 2160.0f, "%.0f deg/s");
+		ImGui::PopItemWidth();
+		ImGui::Separator();
+		ImGui::Spacing();
+		if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
+		{
+			triggerReset = true;
+		}
+	}
+	GUIComponent::EndCard();
+
 	ImGui::SameLine();
-	if (ImGui::Button("Reset"))
+
+	if (GUIComponent::BeginCard("##car_transform", "Transform & Stance", 0.0f, 0.0f))
 	{
-		triggerReset = true;
+		ImGui::PushItemWidth(GUIComponent::SliderWidth(90.0f));
+		for (const SliderSpec& spec : kCarSliders)
+		{
+			if (spec.member != &CarVisualSettings::spinSpeed)
+			{
+				changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
+			}
+		}
+		ImGui::PopItemWidth();
 	}
-
-	const float avail = ImGui::GetContentRegionAvail().x;
-	changed |= ImGui::Checkbox("180 Flip", &uiState.turn180);
-	ImGui::SameLine();
-	changed |= ImGui::Checkbox("Hide Wheels", &uiState.hideWheels);
-	if (avail >= 245.0f)
-	{
-		ImGui::SameLine();
-	}
-	changed |= ImGui::Checkbox("Spin", &uiState.spinCar);
-
-	ImGui::Separator();
-	const float itemWidth = (avail - 95.0f > 60.0f) ? (avail - 95.0f) : 60.0f;
-	ImGui::PushItemWidth(itemWidth);
-
-	for (const SliderSpec& spec : kCarSliders)
-	{
-		changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
-	}
-
-	ImGui::PopItemWidth();
+	GUIComponent::EndCard();
 
 	if (changed || triggerReset)
 	{
