@@ -48,8 +48,15 @@ namespace
 	bool g_appliedProfile = false;
 	FProfileCameraSettings g_origProfile{};
 
+	int32_t g_lastPriObjId = -1;
+	bool g_hasPriBaseline = false;
+	bool g_appliedPriProfile = false;
+	FProfileCameraSettings g_origPriProfile{};
+
 	bool g_lastActiveIsGameCam = false;
 	bool g_loggedFirstHook = false;
+	bool g_loggedGameCamSource = false;
+	bool g_loggedStateGetProfile = false;
 
 	void ReadProfileToState(const FProfileCameraSettings& src, CameraSettingsState& dst)
 	{
@@ -103,6 +110,41 @@ namespace
 		return !isGameCam || s.lockFov || s.fov < 60.0f || s.fov > 110.0f;
 	}
 
+	ACameraSettingsActor_TA* ResolveCameraSettingsActor(ACamera_TA* camTA, APRI_TA*& outPri)
+	{
+		outPri = nullptr;
+		APlayerController* pc = camTA->PCOwner;
+		if (!pc || !IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(pc), false) || !pc->IsA(APlayerController_TA::StaticClass()))
+		{
+			pc = Instances.IAPlayerController();
+		}
+		if (pc && IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(pc), false) && pc->IsA(APlayerController_TA::StaticClass()))
+		{
+			APRI_TA* pri = reinterpret_cast<APlayerController_TA*>(pc)->PRI;
+			if (pri && IsAddressAccessValid<APRI_TA>(reinterpret_cast<uintptr_t>(pri), true))
+			{
+				outPri = pri;
+			}
+		}
+
+		if (camTA->CameraSettings && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(camTA->CameraSettings), true))
+		{
+			return camTA->CameraSettings;
+		}
+		if (outPri)
+		{
+			if (outPri->PersistentCamera && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(outPri->PersistentCamera), true))
+			{
+				return outPri->PersistentCamera;
+			}
+			if (outPri->Camera && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(outPri->Camera), true))
+			{
+				return outPri->Camera;
+			}
+		}
+		return nullptr;
+	}
+
 	void ApplyCameraPre(UObject* caller)
 	{
 		if (!caller || !IsAddressAccessValid<ACamera>(reinterpret_cast<uintptr_t>(caller), true))
@@ -127,8 +169,30 @@ namespace
 		if (isGameCam)
 		{
 			ACamera_TA* camTA = reinterpret_cast<ACamera_TA*>(cam);
-			ACameraSettingsActor_TA* actor = camTA->CameraSettings;
-			if (actor && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(actor), true))
+			APRI_TA* pri = nullptr;
+			ACameraSettingsActor_TA* actor = ResolveCameraSettingsActor(camTA, pri);
+
+			if (!g_loggedGameCamSource)
+			{
+				g_loggedGameCamSource = true;
+				Console.Success(std::string("[RLM Camera] Game Camera_TA ready (camSettings=") +
+					(camTA->CameraSettings ? "YES" : "NO") +
+					", pri=" + (pri ? "YES" : "NO") +
+					", resolvedActor=" + (actor ? "YES" : "NO") + ").");
+			}
+
+			if (pri)
+			{
+				if (pri->ObjectInternalInteger != g_lastPriObjId || !g_hasPriBaseline)
+				{
+					g_lastPriObjId = pri->ObjectInternalInteger;
+					g_origPriProfile = pri->CameraSettings;
+					g_hasPriBaseline = true;
+					g_appliedPriProfile = false;
+				}
+			}
+
+			if (actor)
 			{
 				if (actor->ObjectInternalInteger != g_lastActorObjId || !g_hasProfileBaseline)
 				{
@@ -153,6 +217,11 @@ namespace
 				if (g_resetRequested)
 				{
 					actor->ProfileSettings = g_origProfile;
+					if (pri && g_hasPriBaseline)
+					{
+						pri->CameraSettings = g_origPriProfile;
+						g_appliedPriProfile = false;
+					}
 					ReadProfileToState(g_origProfile, g_state);
 					g_state.enabled = false;
 					g_state.lockFov = false;
@@ -163,11 +232,56 @@ namespace
 				{
 					ApplyStateToProfile(g_state, actor->ProfileSettings);
 					g_appliedProfile = true;
+					if (pri)
+					{
+						ApplyStateToProfile(g_state, pri->CameraSettings);
+						g_appliedPriProfile = true;
+					}
 				}
-				else if (g_appliedProfile && g_hasProfileBaseline)
+				else
 				{
-					actor->ProfileSettings = g_origProfile;
-					g_appliedProfile = false;
+					if (g_appliedProfile && g_hasProfileBaseline)
+					{
+						actor->ProfileSettings = g_origProfile;
+						g_appliedProfile = false;
+					}
+					if (pri && g_appliedPriProfile && g_hasPriBaseline)
+					{
+						pri->CameraSettings = g_origPriProfile;
+						g_appliedPriProfile = false;
+					}
+				}
+			}
+			else if (pri)
+			{
+				if (!g_syncedOnceFromGame && !g_state.enabled)
+				{
+					ReadProfileToState(g_origPriProfile, g_state);
+					g_syncedOnceFromGame = true;
+				}
+				if (g_syncRequested)
+				{
+					ReadProfileToState(g_origPriProfile, g_state);
+					g_syncRequested = false;
+				}
+				if (g_resetRequested)
+				{
+					pri->CameraSettings = g_origPriProfile;
+					ReadProfileToState(g_origPriProfile, g_state);
+					g_state.enabled = false;
+					g_state.lockFov = false;
+					g_appliedPriProfile = false;
+					g_resetRequested = false;
+				}
+				else if (g_state.enabled && !g_unloading.load())
+				{
+					ApplyStateToProfile(g_state, pri->CameraSettings);
+					g_appliedPriProfile = true;
+				}
+				else if (g_appliedPriProfile && g_hasPriBaseline)
+				{
+					pri->CameraSettings = g_origPriProfile;
+					g_appliedPriProfile = false;
 				}
 			}
 		}
@@ -237,6 +351,28 @@ namespace
 	{
 		ApplyCameraPost(event.Caller());
 	}
+
+	void OnGetProfileCameraSettingsPost(const PostEvent& event)
+	{
+		std::lock_guard<std::mutex> lock(g_cameraMutex);
+		if (!g_loggedStateGetProfile)
+		{
+			g_loggedStateGetProfile = true;
+			Console.Success("[RLM Camera] GetProfileCameraSettings hook active.");
+		}
+		if (g_unloading.load() || !g_state.enabled)
+		{
+			return;
+		}
+		if (event.Params() && IsAddressAccessValid<FProfileCameraSettings>(reinterpret_cast<uintptr_t>(event.Params()), true))
+		{
+			ApplyStateToProfile(g_state, *reinterpret_cast<FProfileCameraSettings*>(event.Params()));
+		}
+		if (event.Result() && IsAddressAccessValid<FProfileCameraSettings>(reinterpret_cast<uintptr_t>(event.Result()), true))
+		{
+			ApplyStateToProfile(g_state, *reinterpret_cast<FProfileCameraSettings*>(event.Result()));
+		}
+	}
 }
 
 void CameraMod::Initialize()
@@ -255,8 +391,13 @@ void CameraMod::Initialize()
 		g_hasProfileBaseline = false;
 		g_syncedOnceFromGame = false;
 		g_appliedProfile = false;
+		g_lastPriObjId = -1;
+		g_hasPriBaseline = false;
+		g_appliedPriProfile = false;
 		g_lastActiveIsGameCam = false;
 		g_loggedFirstHook = false;
+		g_loggedGameCamSource = false;
+		g_loggedStateGetProfile = false;
 	}
 
 	int hookedCount = 0;
@@ -272,6 +413,18 @@ void CameraMod::Initialize()
 	{
 		Events.HookEventPre("Function ProjectX.Camera_X.UpdateCamera", &OnCameraUpdatePre);
 		Events.HookEventPost("Function ProjectX.Camera_X.UpdateCamera", &OnCameraUpdatePost);
+		++hookedCount;
+	}
+
+	if (Instances.FindStaticFunction("Function TAGame.CameraState_TA.GetProfileCameraSettings"))
+	{
+		Events.HookEventPost("Function TAGame.CameraState_TA.GetProfileCameraSettings", &OnGetProfileCameraSettingsPost);
+		++hookedCount;
+	}
+
+	if (Instances.FindStaticFunction("Function TAGame.CameraState_CarRef_TA.GetProfileCameraSettings"))
+	{
+		Events.HookEventPost("Function TAGame.CameraState_CarRef_TA.GetProfileCameraSettings", &OnGetProfileCameraSettingsPost);
 		++hookedCount;
 	}
 

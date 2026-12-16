@@ -7,6 +7,7 @@ struct CarVisualSettings
 	bool turn180 = false;
 	bool spinCar = false;
 	bool hideWheels = false;
+	float spinSpeed = 360.0f;
 	float wheelScale = 1.0f;
 	float camberDeg = 0.0f;
 	float suspension = 0.0f;
