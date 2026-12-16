@@ -428,6 +428,7 @@ void GUIComponent::InitMainTab()
 	{
 		CameraMod::PrepareUnload();
 		CarMod::PrepareUnload();
+		PaintMod::PrepareUnload();
 		g_unloadRequested.store(true);
 	}
 }
@@ -464,6 +465,11 @@ void GUIComponent::Render()
 				if (ImGui::BeginTabItem("Car"))
 				{
 					CarMod::RenderTab();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Loadout"))
+				{
+					PaintMod::RenderTab();
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Misc"))
