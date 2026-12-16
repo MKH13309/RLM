@@ -28,6 +28,7 @@ set(RLM_SOURCES
     Modules/Mods/Camera.cpp
     Modules/Mods/Car.cpp
     Modules/Mods/Paint.cpp
+    Modules/Mods/Items.cpp
     ImGui/imgui.cpp
     ImGui/imgui_demo.cpp
     ImGui/imgui_draw.cpp

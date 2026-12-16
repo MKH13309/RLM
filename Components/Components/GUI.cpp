@@ -506,6 +506,7 @@ void GUIComponent::InitMainTab()
 			CameraMod::PrepareUnload();
 			CarMod::PrepareUnload();
 			PaintMod::PrepareUnload();
+			ItemsMod::PrepareUnload();
 			g_unloadRequested.store(true);
 		}
 	}
@@ -542,8 +543,8 @@ void GUIComponent::Render()
 		static int s_activeTab = 0;
 		const char* tabLabels[] = { "Camera", "Car", "Loadout", "Misc" };
 
-		ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f, 340.0f), ImVec2(1600.0f, 1000.0f));
-		ImGui::SetNextWindowSize(ImVec2(720.0f, 430.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f, 360.0f), ImVec2(1600.0f, 1000.0f));
+		ImGui::SetNextWindowSize(ImVec2(740.0f, 470.0f), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 		{
 			const ImGuiStyle& style = ImGui::GetStyle();
@@ -595,6 +596,7 @@ void GUIComponent::Render()
 			}
 			else if (s_activeTab == 2)
 			{
+				ItemsMod::RenderSection();
 				PaintMod::RenderTab();
 			}
 			else

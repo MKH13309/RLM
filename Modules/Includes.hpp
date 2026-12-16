@@ -3,3 +3,4 @@
 #include "Mods/Camera.hpp"
 #include "Mods/Car.hpp"
 #include "Mods/Paint.hpp"
+#include "Mods/Items.hpp"
