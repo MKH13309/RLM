@@ -71,6 +71,46 @@ bool SafeWrite(uintptr_t address, T value)
     return true;
 }
 
+template <typename T>
+inline bool IsValidUObject(const T* ptr, bool requireWrite = false)
+{
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (!IsAddressAccessValid<T>(addr, requireWrite))
+    {
+        return false;
+    }
+
+    const UObject* obj = reinterpret_cast<const UObject*>(ptr);
+    auto* gobjects = UObject::GObjObjects();
+    if (!gobjects)
+    {
+        return false;
+    }
+
+    const int32_t idx = obj->ObjectInternalInteger;
+    if (idx < 0 || idx >= gobjects->size())
+    {
+        return false;
+    }
+
+    if (gobjects->at(idx) != obj)
+    {
+        return false;
+    }
+
+    if (obj->ObjectFlags & RF_PendingKill)
+    {
+        return false;
+    }
+
+    if (!obj->Class || !IsAddressAccessValid<UClass>(reinterpret_cast<uintptr_t>(obj->Class), false))
+    {
+        return false;
+    }
+
+    return true;
+}
+
 template<typename T>
 std::string to_hex(T i)
 {

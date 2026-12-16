@@ -151,8 +151,8 @@ namespace Hooks
 
 	void GFxDataMainMenuAdded(PreEvent& event)
 	{
+		Instances.SetPlayerController(nullptr);
 		GameState.MainMenuAdded();
-
 	}
 }
 

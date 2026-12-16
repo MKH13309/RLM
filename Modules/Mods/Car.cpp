@@ -10,6 +10,8 @@
 namespace
 {
 	constexpr int kMaxWheels = 8;
+	constexpr float kPi = 3.14159265358979323846f;
+	constexpr float kDegToRad = kPi / 180.0f;
 	constexpr float kDegToURot = 65536.0f / 360.0f;
 
 	struct WheelBaseline
@@ -25,10 +27,13 @@ namespace
 	struct SkelControlBaseline
 	{
 		int32_t objId = -1;
+		bool valid = false;
 		bool applyTrans = false;
 		bool applyRot = false;
 		bool addTrans = false;
 		bool addRot = false;
+		EBoneControlSpace transSpace = EBoneControlSpace::BCS_ComponentSpace;
+		EBoneControlSpace rotSpace = EBoneControlSpace::BCS_BoneSpace;
 		FVector trans{};
 		FRotator rot{};
 		float boneScale = 1.0f;
@@ -68,19 +73,20 @@ namespace
 	int32_t g_lastMeshObjId = -1;
 	bool g_hasMeshBaseline = false;
 	bool g_appliedToMesh = false;
+	bool g_gameSkelDirty = false;
 	bool g_lastIsGameCar = false;
 	bool g_loggedGameControls = false;
 	bool g_loggedPreviewWheels = false;
-	bool g_loggedSkelTick = false;
 
 	FRotator g_origMeshRot{};
 	FVector g_origMeshTrans{};
 	float g_origMeshScale = 1.0f;
 	FVector g_origMeshScale3D{ 1.0f, 1.0f, 1.0f };
 	std::array<WheelBaseline, kMaxWheels> g_wheelBaselines{};
-	SkelControlBaseline g_chassisBase{};
-	std::array<SkelControlBaseline, kMaxWheels> g_steerBaselines{};
-	std::array<SkelControlBaseline, kMaxWheels> g_transBaselines{};
+
+	SkelControlBaseline g_chassisSaved{};
+	std::array<SkelControlBaseline, kMaxWheels> g_steerSaved{};
+	std::array<SkelControlBaseline, kMaxWheels> g_transSaved{};
 
 	float g_spinAccumDeg = 0.0f;
 	std::chrono::steady_clock::time_point g_lastSpinTime{};
@@ -95,44 +101,71 @@ namespace
 		return static_cast<int32_t>(std::lround(deg * kDegToURot));
 	}
 
-	void CaptureSkelBaseline(USkelControlSingleBone* ctrl, SkelControlBaseline& out)
+	FVector RotateVectorUE3(float pitchDeg, float yawDeg, float rollDeg, const FVector& v)
 	{
-		if (!ctrl || !IsAddressAccessValid<USkelControlSingleBone>(reinterpret_cast<uintptr_t>(ctrl), true))
-		{
-			return;
-		}
-		if (ctrl->ObjectInternalInteger != out.objId)
-		{
-			out.objId = ctrl->ObjectInternalInteger;
-			out.applyTrans = (ctrl->bApplyTranslation != 0);
-			out.applyRot = (ctrl->bApplyRotation != 0);
-			out.addTrans = (ctrl->bAddTranslation != 0);
-			out.addRot = (ctrl->bAddRotation != 0);
-			out.trans = ctrl->BoneTranslation;
-			out.rot = ctrl->BoneRotation;
-			out.boneScale = ctrl->BoneScale;
-			out.strength = ctrl->ControlStrength;
-		}
+		const float p = pitchDeg * kDegToRad;
+		const float y = yawDeg * kDegToRad;
+		const float r = rollDeg * kDegToRad;
+
+		const float sp = std::sin(p);
+		const float cp = std::cos(p);
+		const float sy = std::sin(y);
+		const float cy = std::cos(y);
+		const float sr = std::sin(r);
+		const float cr = std::cos(r);
+
+		const FVector axisX{ cp * cy, cp * sy, sp };
+		const FVector axisY{ sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp };
+		const FVector axisZ{ -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp };
+
+		return FVector{
+			v.X * axisX.X + v.Y * axisY.X + v.Z * axisZ.X,
+			v.X * axisX.Y + v.Y * axisY.Y + v.Z * axisZ.Y,
+			v.X * axisX.Z + v.Y * axisY.Z + v.Z * axisZ.Z
+		};
 	}
 
-	void RestoreSkelControl(USkelControlSingleBone* ctrl, const SkelControlBaseline& base)
+	void SaveSkelControl(USkelControlSingleBone* ctrl, SkelControlBaseline& out)
 	{
-		if (!ctrl || !IsAddressAccessValid<USkelControlSingleBone>(reinterpret_cast<uintptr_t>(ctrl), true))
+		out.valid = false;
+		if (!IsValidUObject(ctrl, true))
 		{
 			return;
 		}
-		if (ctrl->ObjectInternalInteger != base.objId)
+		out.valid = true;
+		out.objId = ctrl->ObjectInternalInteger;
+		out.applyTrans = (ctrl->bApplyTranslation != 0);
+		out.applyRot = (ctrl->bApplyRotation != 0);
+		out.addTrans = (ctrl->bAddTranslation != 0);
+		out.addRot = (ctrl->bAddRotation != 0);
+		out.transSpace = ctrl->BoneTranslationSpace;
+		out.rotSpace = ctrl->BoneRotationSpace;
+		out.trans = ctrl->BoneTranslation;
+		out.rot = ctrl->BoneRotation;
+		out.boneScale = ctrl->BoneScale;
+		out.strength = ctrl->ControlStrength;
+	}
+
+	void RestoreSkelControl(USkelControlSingleBone* ctrl, const SkelControlBaseline& saved)
+	{
+		if (!saved.valid || !IsValidUObject(ctrl, true))
 		{
 			return;
 		}
-		ctrl->bApplyTranslation = base.applyTrans ? 1 : 0;
-		ctrl->bApplyRotation = base.applyRot ? 1 : 0;
-		ctrl->bAddTranslation = base.addTrans ? 1 : 0;
-		ctrl->bAddRotation = base.addRot ? 1 : 0;
-		ctrl->BoneTranslation = base.trans;
-		ctrl->BoneRotation = base.rot;
-		ctrl->BoneScale = base.boneScale;
-		ctrl->ControlStrength = base.strength;
+		if (ctrl->ObjectInternalInteger != saved.objId)
+		{
+			return;
+		}
+		ctrl->bApplyTranslation = saved.applyTrans ? 1 : 0;
+		ctrl->bApplyRotation = saved.applyRot ? 1 : 0;
+		ctrl->bAddTranslation = saved.addTrans ? 1 : 0;
+		ctrl->bAddRotation = saved.addRot ? 1 : 0;
+		ctrl->BoneTranslationSpace = saved.transSpace;
+		ctrl->BoneRotationSpace = saved.rotSpace;
+		ctrl->BoneTranslation = saved.trans;
+		ctrl->BoneRotation = saved.rot;
+		ctrl->BoneScale = saved.boneScale;
+		ctrl->ControlStrength = saved.strength;
 	}
 
 	void ResetBaselinesLocked()
@@ -140,13 +173,47 @@ namespace
 		g_lastMeshObjId = -1;
 		g_hasMeshBaseline = false;
 		g_appliedToMesh = false;
+		g_gameSkelDirty = false;
 		g_wheelBaselines = {};
-		g_chassisBase = {};
-		g_steerBaselines = {};
-		g_transBaselines = {};
+		g_chassisSaved = {};
+		g_steerSaved = {};
+		g_transSaved = {};
 	}
 
-	void CaptureMeshBaselineLocked(UCarMeshComponent_TA* mesh, bool isGameCar)
+	void RestoreGameSkelControls(UCarMeshComponent_TA* mesh)
+	{
+		if (!IsValidUObject(mesh, true) || !mesh->bAttached)
+		{
+			return;
+		}
+
+		SkelControlBaseline chassisSaved{};
+		std::array<SkelControlBaseline, kMaxWheels> steerSaved{};
+		std::array<SkelControlBaseline, kMaxWheels> transSaved{};
+		int ctrlCount = 0;
+
+		{
+			std::lock_guard<std::mutex> lock(g_carMutex);
+			if (!g_gameSkelDirty || mesh->ObjectInternalInteger != g_lastMeshObjId)
+			{
+				return;
+			}
+			chassisSaved = g_chassisSaved;
+			steerSaved = g_steerSaved;
+			transSaved = g_transSaved;
+			ctrlCount = (mesh->WheelControls.size() < kMaxWheels) ? mesh->WheelControls.size() : kMaxWheels;
+			g_gameSkelDirty = false;
+		}
+
+		RestoreSkelControl(mesh->ChassisSpringControl, chassisSaved);
+		for (int i = 0; i < ctrlCount; ++i)
+		{
+			RestoreSkelControl(mesh->WheelControls[i].SteerControl, steerSaved[i]);
+			RestoreSkelControl(mesh->WheelControls[i].TranslationControl, transSaved[i]);
+		}
+	}
+
+	void CaptureMeshBaselineLocked(UCarMeshComponent_TA* mesh)
 	{
 		if (mesh->ObjectInternalInteger != g_lastMeshObjId || !g_hasMeshBaseline)
 		{
@@ -156,18 +223,19 @@ namespace
 			g_origMeshScale = mesh->Scale;
 			g_origMeshScale3D = mesh->Scale3D;
 			g_wheelBaselines = {};
-			g_chassisBase = {};
-			g_steerBaselines = {};
-			g_transBaselines = {};
+			g_chassisSaved = {};
+			g_steerSaved = {};
+			g_transSaved = {};
 			g_hasMeshBaseline = true;
 			g_appliedToMesh = false;
+			g_gameSkelDirty = false;
 		}
 
 		const int wheelCount = (mesh->WheelMeshes.size() < kMaxWheels) ? mesh->WheelMeshes.size() : kMaxWheels;
 		for (int i = 0; i < wheelCount; ++i)
 		{
 			UMeshComponent* w = mesh->WheelMeshes[i];
-			if (!w || !IsAddressAccessValid<UMeshComponent>(reinterpret_cast<uintptr_t>(w), true))
+			if (!IsValidUObject(w, true))
 			{
 				continue;
 			}
@@ -179,17 +247,6 @@ namespace
 				g_wheelBaselines[i].rotation = w->Rotation;
 				g_wheelBaselines[i].translation = w->Translation;
 				g_wheelBaselines[i].hidden = (w->HiddenGame != 0);
-			}
-		}
-
-		if (isGameCar)
-		{
-			CaptureSkelBaseline(mesh->ChassisSpringControl, g_chassisBase);
-			const int ctrlCount = (mesh->WheelControls.size() < kMaxWheels) ? mesh->WheelControls.size() : kMaxWheels;
-			for (int i = 0; i < ctrlCount; ++i)
-			{
-				CaptureSkelBaseline(mesh->WheelControls[i].SteerControl, g_steerBaselines[i]);
-				CaptureSkelBaseline(mesh->WheelControls[i].TranslationControl, g_transBaselines[i]);
 			}
 		}
 	}
@@ -224,11 +281,60 @@ namespace
 		}
 	}
 
+	void LogGameCarDetails(UCarMeshComponent_TA* mesh)
+	{
+		std::string msg = "[RLM Car] Game Car_TA CarMesh ready: wheels=" + std::to_string(mesh->WheelMeshes.size()) +
+			" controls=" + std::to_string(mesh->WheelControls.size()) +
+			" chassisCtrl=" + (mesh->ChassisSpringControl ? "YES" : "NO");
+		for (int i = 0; i < mesh->WheelControls.size() && i < 4; ++i)
+		{
+			const FWheelSkelControlSet& wc = mesh->WheelControls[i];
+			msg += " | w" + std::to_string(i) + ":";
+			if (wc.Wheel && IsValidUObject(wc.Wheel))
+			{
+				msg += "idx=" + std::to_string(wc.Wheel->WheelIndex) +
+					" rest=(" + std::to_string(static_cast<int>(wc.Wheel->LocalRestPosition.X)) + "," +
+					std::to_string(static_cast<int>(wc.Wheel->LocalRestPosition.Y)) + "," +
+					std::to_string(static_cast<int>(wc.Wheel->LocalRestPosition.Z)) + ")";
+			}
+			if (wc.TranslationControl && IsValidUObject(wc.TranslationControl))
+			{
+				msg += " tr(" + std::to_string(static_cast<int>(wc.TranslationControl->BoneTranslationSpace)) + "," +
+					std::to_string(wc.TranslationControl->bAddTranslation) + "," +
+					std::to_string(static_cast<int>(wc.TranslationControl->ControlStrength * 100)) + ")";
+			}
+			else
+			{
+				msg += " tr=NULL";
+			}
+			if (wc.SteerControl && IsValidUObject(wc.SteerControl))
+			{
+				msg += " st(" + std::to_string(static_cast<int>(wc.SteerControl->BoneRotationSpace)) + "," +
+					std::to_string(wc.SteerControl->bAddRotation) + "," +
+					std::to_string(static_cast<int>(wc.SteerControl->ControlStrength * 100)) + ")";
+			}
+			else
+			{
+				msg += " st=NULL";
+			}
+		}
+		Console.Success(msg);
+	}
+
 	void ApplyCarVisuals(UCarMeshComponent_TA* mesh, bool isGameCar)
 	{
-		if (!mesh || !IsAddressAccessValid<UCarMeshComponent_TA>(reinterpret_cast<uintptr_t>(mesh), true))
+		if (!IsValidUObject(mesh, true) || !mesh->bAttached)
 		{
 			return;
+		}
+		if (IsValidUObject(mesh->Owner) && mesh->Owner->bDeleteMe)
+		{
+			return;
+		}
+
+		if (isGameCar)
+		{
+			RestoreGameSkelControls(mesh);
 		}
 
 		CarVisualSettings cfg{};
@@ -236,9 +342,6 @@ namespace
 		FVector baseTrans{};
 		FVector baseScale3D{ 1.0f, 1.0f, 1.0f };
 		std::array<WheelBaseline, kMaxWheels> wheelBase{};
-		SkelControlBaseline chassisBase{};
-		std::array<SkelControlBaseline, kMaxWheels> steerBase{};
-		std::array<SkelControlBaseline, kMaxWheels> transBase{};
 		int wheelCount = 0;
 		int ctrlCount = 0;
 		bool shouldRestore = false;
@@ -249,9 +352,9 @@ namespace
 		{
 			std::lock_guard<std::mutex> lock(g_carMutex);
 			g_lastIsGameCar = isGameCar;
-			CaptureMeshBaselineLocked(mesh, isGameCar);
+			CaptureMeshBaselineLocked(mesh);
 
-			if (isGameCar && !g_loggedGameControls && (mesh->WheelControls.size() > 0 || mesh->WheelMeshes.size() > 0))
+			if (isGameCar && !g_loggedGameControls && mesh->WheelControls.size() > 0 && mesh->WheelMeshes.size() > 0)
 			{
 				g_loggedGameControls = true;
 				logGameNow = true;
@@ -310,41 +413,24 @@ namespace
 			baseTrans = g_origMeshTrans;
 			baseScale3D = g_origMeshScale3D;
 			wheelBase = g_wheelBaselines;
-			chassisBase = g_chassisBase;
-			steerBase = g_steerBaselines;
-			transBase = g_transBaselines;
 			wheelCount = (mesh->WheelMeshes.size() < kMaxWheels) ? mesh->WheelMeshes.size() : kMaxWheels;
 			ctrlCount = isGameCar ? ((mesh->WheelControls.size() < kMaxWheels) ? mesh->WheelControls.size() : kMaxWheels) : 0;
+
+			if (shouldApply && isGameCar)
+			{
+				SaveSkelControl(mesh->ChassisSpringControl, g_chassisSaved);
+				for (int i = 0; i < ctrlCount; ++i)
+				{
+					SaveSkelControl(mesh->WheelControls[i].SteerControl, g_steerSaved[i]);
+					SaveSkelControl(mesh->WheelControls[i].TranslationControl, g_transSaved[i]);
+				}
+				g_gameSkelDirty = true;
+			}
 		}
 
 		if (logGameNow)
 		{
-			std::string msg = "[RLM Car] Game CarMesh ready: wheels=" + std::to_string(mesh->WheelMeshes.size()) +
-				" controls=" + std::to_string(mesh->WheelControls.size()) +
-				" chassisCtrl=" + (mesh->ChassisSpringControl ? "YES" : "NO") +
-				" b0=" + mesh->GetBoneName(0).ToString() +
-				" b1=" + mesh->GetBoneName(1).ToString();
-			if (mesh->ChassisSpringControl)
-			{
-				msg += " chName=" + mesh->ChassisSpringControl->ControlName.ToString() +
-					" chRotSp=" + std::to_string(static_cast<int>(mesh->ChassisSpringControl->BoneRotationSpace)) +
-					" chTrSp=" + std::to_string(static_cast<int>(mesh->ChassisSpringControl->BoneTranslationSpace));
-			}
-			if (mesh->WheelControls.size() > 0 && mesh->WheelControls[0].SteerControl)
-			{
-				msg += " steer0=" + mesh->WheelControls[0].SteerControl->ControlName.ToString() +
-					" stRotSp=" + std::to_string(static_cast<int>(mesh->WheelControls[0].SteerControl->BoneRotationSpace));
-			}
-			if (mesh->Animations && mesh->Animations->IsA(UAnimTree::StaticClass()))
-			{
-				UAnimTree* tree = reinterpret_cast<UAnimTree*>(mesh->Animations);
-				msg += " skelLists=" + std::to_string(tree->SkelControlLists.size());
-				for (int li = 0; li < tree->SkelControlLists.size() && li < 8; ++li)
-				{
-					msg += " [" + tree->SkelControlLists[li].BoneName.ToString() + "]";
-				}
-			}
-			Console.Success(msg);
+			LogGameCarDetails(mesh);
 		}
 
 		if (!shouldRestore && !shouldApply)
@@ -358,20 +444,11 @@ namespace
 			{
 				WritePrimitiveTransform(mesh, baseRot, baseTrans, baseScale3D);
 			}
-			else
-			{
-				RestoreSkelControl(mesh->ChassisSpringControl, chassisBase);
-				for (int i = 0; i < ctrlCount; ++i)
-				{
-					RestoreSkelControl(mesh->WheelControls[i].SteerControl, steerBase[i]);
-					RestoreSkelControl(mesh->WheelControls[i].TranslationControl, transBase[i]);
-				}
-			}
 
 			for (int i = 0; i < wheelCount; ++i)
 			{
 				UMeshComponent* w = mesh->WheelMeshes[i];
-				if (!w || !IsAddressAccessValid<UMeshComponent>(reinterpret_cast<uintptr_t>(w), true))
+				if (!IsValidUObject(w, true))
 				{
 					continue;
 				}
@@ -381,10 +458,16 @@ namespace
 					WritePrimitiveTransform(w, wheelBase[i].rotation, wheelBase[i].translation, wheelBase[i].scale3D);
 				}
 			}
+
+			if (isGameCar)
+			{
+				mesh->ForceSkelUpdate();
+			}
 			return;
 		}
 
-		const int32_t addYaw = DegToRotUnits(cfg.yawDeg + spinYawDeg + (cfg.turn180 ? 180.0f : 0.0f));
+		const float totalYawDeg = cfg.yawDeg + spinYawDeg + (cfg.turn180 ? 180.0f : 0.0f);
+		const int32_t addYaw = DegToRotUnits(totalYawDeg);
 		const int32_t addPitch = DegToRotUnits(cfg.pitchDeg);
 		const int32_t addRoll = DegToRotUnits(cfg.rollDeg);
 		const int32_t camberUnits = DegToRotUnits(cfg.camberDeg);
@@ -412,7 +495,7 @@ namespace
 			for (int i = 0; i < wheelCount; ++i)
 			{
 				UMeshComponent* w = mesh->WheelMeshes[i];
-				if (!w || !IsAddressAccessValid<UMeshComponent>(reinterpret_cast<uintptr_t>(w), true))
+				if (!IsValidUObject(w, true))
 				{
 					continue;
 				}
@@ -440,36 +523,76 @@ namespace
 			return;
 		}
 
-		if (mesh->ChassisSpringControl && IsAddressAccessValid<USkelControlSingleBone>(reinterpret_cast<uintptr_t>(mesh->ChassisSpringControl), true))
+		if (IsValidUObject(mesh->ChassisSpringControl, true))
 		{
 			USkelControlSingleBone* chassis = mesh->ChassisSpringControl;
 			chassis->ControlStrength = 1.0f;
 			chassis->bPostPhysicsController = 1;
 			chassis->bApplyTranslation = 1;
 			chassis->bAddTranslation = 1;
-			chassis->BoneTranslation = FVector{ 0.0f, 0.0f, cfg.suspension };
+			chassis->BoneTranslationSpace = EBoneControlSpace::BCS_ComponentSpace;
+			chassis->BoneTranslation.Z += cfg.suspension;
 			chassis->bApplyRotation = 1;
 			chassis->bAddRotation = 1;
-			chassis->BoneRotation = FRotator{ addPitch, addYaw, addRoll };
-			chassis->BoneScale = chassisBase.boneScale * cfg.carScale;
+			chassis->BoneRotationSpace = EBoneControlSpace::BCS_ComponentSpace;
+			chassis->BoneRotation.Pitch += addPitch;
+			chassis->BoneRotation.Yaw += addYaw;
+			chassis->BoneRotation.Roll += addRoll;
+			chassis->BoneScale *= cfg.carScale;
 		}
 
 		for (int i = 0; i < ctrlCount; ++i)
 		{
+			UWheel_TA* wheel = mesh->WheelControls[i].Wheel;
+			USkelControlSingleBone* transCtrl = mesh->WheelControls[i].TranslationControl;
 			USkelControlSingleBone* steer = mesh->WheelControls[i].SteerControl;
-			if (steer && IsAddressAccessValid<USkelControlSingleBone>(reinterpret_cast<uintptr_t>(steer), true))
+
+			if (IsValidUObject(wheel) && IsValidUObject(transCtrl, true))
 			{
+				FVector restPos = wheel->LocalRestPosition;
+				if (std::fabs(restPos.X) < 0.01f && std::fabs(restPos.Y) < 0.01f)
+				{
+					restPos = wheel->PresetRestPosition;
+				}
+				const FVector scaledPos{
+					restPos.X * cfg.carScale,
+					restPos.Y * cfg.carScale,
+					restPos.Z * cfg.carScale
+				};
+				const FVector rotatedPos = RotateVectorUE3(cfg.pitchDeg, totalYawDeg, cfg.rollDeg, scaledPos);
+				const FVector deltaPos{
+					rotatedPos.X - restPos.X,
+					rotatedPos.Y - restPos.Y,
+					rotatedPos.Z - restPos.Z
+				};
+
+				transCtrl->ControlStrength = 1.0f;
+				transCtrl->bPostPhysicsController = 1;
+				transCtrl->bApplyTranslation = 1;
+				transCtrl->bAddTranslation = 1;
+				transCtrl->BoneTranslationSpace = EBoneControlSpace::BCS_ComponentSpace;
+				transCtrl->BoneTranslation.X += deltaPos.X;
+				transCtrl->BoneTranslation.Y += deltaPos.Y;
+				transCtrl->BoneTranslation.Z += deltaPos.Z;
+			}
+
+			if (IsValidUObject(steer, true))
+			{
+				const bool isRight = (i == 1 || i == 3);
 				steer->ControlStrength = 1.0f;
 				steer->bPostPhysicsController = 1;
 				steer->bApplyRotation = 1;
-				steer->BoneRotation.Roll = steerBase[i].rot.Roll + camberUnits;
+				steer->BoneRotation.Pitch += isRight ? -addPitch : addPitch;
+				steer->BoneRotation.Yaw += addYaw;
+				steer->BoneRotation.Roll += (isRight ? -addRoll : addRoll) + camberUnits;
 			}
 		}
 
+		const float combinedWheelScale = cfg.wheelScale * cfg.carScale;
 		for (int i = 0; i < wheelCount; ++i)
 		{
 			UMeshComponent* w = mesh->WheelMeshes[i];
-			if (!w || !IsAddressAccessValid<UMeshComponent>(reinterpret_cast<uintptr_t>(w), true))
+			if (!IsValidUObject(w, true))
 			{
 				continue;
 			}
@@ -481,9 +604,9 @@ namespace
 			WritePrimitiveHidden(w, cfg.hideWheels);
 
 			FVector wScale3D{
-				wheelBase[i].scale3D.X * cfg.wheelScale,
-				wheelBase[i].scale3D.Y * cfg.wheelScale,
-				wheelBase[i].scale3D.Z * cfg.wheelScale
+				wheelBase[i].scale3D.X * combinedWheelScale,
+				wheelBase[i].scale3D.Y * combinedWheelScale,
+				wheelBase[i].scale3D.Z * combinedWheelScale
 			};
 
 			FRotator wRot = wheelBase[i].rotation;
@@ -500,15 +623,15 @@ namespace
 
 	ACarPreviewActor_TA* FindActivePreviewActor()
 	{
-		if (g_cachedPreview && IsAddressAccessValid<ACarPreviewActor_TA>(reinterpret_cast<uintptr_t>(g_cachedPreview), false))
+		if (IsValidUObject(g_cachedPreview) && !g_cachedPreview->bDeleteMe &&
+			g_cachedPreview->ObjectInternalInteger == g_cachedPreviewId &&
+			IsValidUObject(g_cachedPreview->CarMesh) &&
+			g_cachedPreview->CarMesh->bAttached)
 		{
-			if (g_cachedPreview->ObjectInternalInteger == g_cachedPreviewId &&
-				g_cachedPreview->CarMesh &&
-				g_cachedPreview->CarMesh->bAttached)
-			{
-				return g_cachedPreview;
-			}
+			return g_cachedPreview;
 		}
+		g_cachedPreview = nullptr;
+		g_cachedPreviewId = -1;
 
 		if (g_scanCooldown > 0)
 		{
@@ -527,12 +650,12 @@ namespace
 		for (int i = count - 1; i >= 0; --i)
 		{
 			UObject* obj = UObject::GObjObjects()->at(i);
-			if (!obj || !obj->IsA(previewClass) || (obj->ObjectFlags & RF_ClassDefaultObject))
+			if (!IsValidUObject(obj) || !obj->IsA(previewClass) || (obj->ObjectFlags & RF_ClassDefaultObject))
 			{
 				continue;
 			}
 			ACarPreviewActor_TA* actor = reinterpret_cast<ACarPreviewActor_TA*>(obj);
-			if (actor->bDeleteMe || !actor->CarMesh || !actor->CarMesh->bAttached)
+			if (actor->bDeleteMe || !IsValidUObject(actor->CarMesh) || !actor->CarMesh->bAttached)
 			{
 				continue;
 			}
@@ -544,68 +667,63 @@ namespace
 		return nullptr;
 	}
 
-	void OnPlayerTickPost(const PostEvent& event)
+	bool IsLocalGameCarMesh(UObject* caller, UCarMeshComponent_TA*& outMesh)
+	{
+		outMesh = nullptr;
+		if (!IsValidUObject(caller, true))
+		{
+			return false;
+		}
+		if (!caller->IsA(UCarMeshComponent_TA::StaticClass()))
+		{
+			return false;
+		}
+		UCarMeshComponent_TA* mesh = reinterpret_cast<UCarMeshComponent_TA*>(caller);
+		if (!mesh->bLocalPlayer || !mesh->bAttached || !IsValidUObject(mesh->Owner) || mesh->Owner->bDeleteMe)
+		{
+			return false;
+		}
+		if (!mesh->Owner->IsA(ACar_TA::StaticClass()))
+		{
+			return false;
+		}
+		outMesh = mesh;
+		return true;
+	}
+
+	void OnPlayerTickPre(PreEvent& event)
 	{
 		UObject* caller = event.Caller();
-		if (!caller || !IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(caller), false))
+		if (!IsValidUObject(caller))
 		{
 			return;
 		}
 
 		APlayerController_TA* pc = reinterpret_cast<APlayerController_TA*>(caller);
-		if (!pc->Player)
+		if (pc->bDeleteMe || !pc->Player || !IsValidUObject(pc->Car) || pc->Car->bDeleteMe)
 		{
 			return;
 		}
 
-		ACar_TA* car = pc->Car;
-		if (!car || !IsAddressAccessValid<ACar_TA>(reinterpret_cast<uintptr_t>(car), false))
-		{
-			return;
-		}
-
-		ApplyCarVisuals(car->CarMesh, true);
+		RestoreGameSkelControls(pc->Car->CarMesh);
 	}
 
-	void OnCameraUpdatePostForCar(const PostEvent& event)
+	void OnSkelMeshTickPre(PreEvent& event)
 	{
-		(void)event;
-
-		APlayerController* basePC = Instances.IAPlayerController();
-		if (!basePC || !IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(basePC), false) || !basePC->IsA(APlayerController_TA::StaticClass()))
+		UCarMeshComponent_TA* mesh = nullptr;
+		if (!IsLocalGameCarMesh(event.Caller(), mesh))
 		{
 			return;
 		}
-
-		APlayerController_TA* pc = reinterpret_cast<APlayerController_TA*>(basePC);
-		if (!pc->Car || !IsAddressAccessValid<ACar_TA>(reinterpret_cast<uintptr_t>(pc->Car), false))
-		{
-			return;
-		}
-
-		ApplyCarVisuals(pc->Car->CarMesh, true);
+		RestoreGameSkelControls(mesh);
 	}
 
 	void OnSkelMeshTickPost(const PostEvent& event)
 	{
-		UObject* caller = event.Caller();
-		if (!caller || !IsAddressAccessValid<UCarMeshComponent_TA>(reinterpret_cast<uintptr_t>(caller), false))
+		UCarMeshComponent_TA* mesh = nullptr;
+		if (!IsLocalGameCarMesh(event.Caller(), mesh))
 		{
 			return;
-		}
-		if (!caller->IsA(UCarMeshComponent_TA::StaticClass()))
-		{
-			return;
-		}
-		UCarMeshComponent_TA* mesh = reinterpret_cast<UCarMeshComponent_TA*>(caller);
-		if (!mesh->bLocalPlayer)
-		{
-			return;
-		}
-		if (!g_loggedSkelTick)
-		{
-			g_loggedSkelTick = true;
-			Console.Success("[RLM Car] SkeletalMeshComponent_TA.Tick fired on local CarMesh.");
 		}
 		ApplyCarVisuals(mesh, true);
 	}
@@ -615,17 +733,17 @@ namespace
 		(void)event;
 
 		APlayerController* basePC = Instances.IAPlayerController();
-		if (basePC && IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(basePC), false) && basePC->IsA(APlayerController_TA::StaticClass()))
+		if (IsValidUObject(basePC) && !basePC->bDeleteMe && basePC->IsA(APlayerController_TA::StaticClass()))
 		{
 			APlayerController_TA* pcTA = reinterpret_cast<APlayerController_TA*>(basePC);
-			if (pcTA->Car && IsAddressAccessValid<ACar_TA>(reinterpret_cast<uintptr_t>(pcTA->Car), false) && pcTA->Car->CarMesh)
+			if (IsValidUObject(pcTA->Car) && !pcTA->Car->bDeleteMe && IsValidUObject(pcTA->Car->CarMesh) && pcTA->Car->CarMesh->bAttached)
 			{
 				return;
 			}
 		}
 
 		ACarPreviewActor_TA* preview = FindActivePreviewActor();
-		if (preview && preview->CarMesh)
+		if (preview && IsValidUObject(preview->CarMesh))
 		{
 			ApplyCarVisuals(preview->CarMesh, false);
 		}
@@ -645,7 +763,6 @@ void CarMod::Initialize()
 		g_lastIsGameCar = false;
 		g_loggedGameControls = false;
 		g_loggedPreviewWheels = false;
-		g_loggedSkelTick = false;
 		g_cachedPreview = nullptr;
 		g_cachedPreviewId = -1;
 		g_scanCooldown = 0;
@@ -656,18 +773,13 @@ void CarMod::Initialize()
 
 	if (Instances.FindStaticFunction("Function TAGame.PlayerController_TA.PlayerTick"))
 	{
-		Events.HookEventPost("Function TAGame.PlayerController_TA.PlayerTick", &OnPlayerTickPost);
-		++hookedCount;
-	}
-
-	if (Instances.FindStaticFunction("Function TAGame.Camera_TA.UpdateCamera"))
-	{
-		Events.HookEventPost("Function TAGame.Camera_TA.UpdateCamera", &OnCameraUpdatePostForCar);
+		Events.HookEventPre("Function TAGame.PlayerController_TA.PlayerTick", &OnPlayerTickPre);
 		++hookedCount;
 	}
 
 	if (Instances.FindStaticFunction("Function TAGame.SkeletalMeshComponent_TA.Tick"))
 	{
+		Events.HookEventPre("Function TAGame.SkeletalMeshComponent_TA.Tick", &OnSkelMeshTickPre);
 		Events.HookEventPost("Function TAGame.SkeletalMeshComponent_TA.Tick", &OnSkelMeshTickPost);
 		++hookedCount;
 	}

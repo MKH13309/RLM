@@ -114,30 +114,30 @@ namespace
 	{
 		outPri = nullptr;
 		APlayerController* pc = camTA->PCOwner;
-		if (!pc || !IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(pc), false) || !pc->IsA(APlayerController_TA::StaticClass()))
+		if (!IsValidUObject(pc) || !pc->IsA(APlayerController_TA::StaticClass()))
 		{
 			pc = Instances.IAPlayerController();
 		}
-		if (pc && IsAddressAccessValid<APlayerController_TA>(reinterpret_cast<uintptr_t>(pc), false) && pc->IsA(APlayerController_TA::StaticClass()))
+		if (IsValidUObject(pc) && pc->IsA(APlayerController_TA::StaticClass()))
 		{
-			APRI_TA* pri = reinterpret_cast<APlayerController_TA*>(pc)->PRI;
-			if (pri && IsAddressAccessValid<APRI_TA>(reinterpret_cast<uintptr_t>(pri), true))
+			APlayerController_TA* pcTA = reinterpret_cast<APlayerController_TA*>(pc);
+			if (!pcTA->bDeleteMe && IsValidUObject(pcTA->PRI, true) && !pcTA->PRI->bDeleteMe)
 			{
-				outPri = pri;
+				outPri = pcTA->PRI;
 			}
 		}
 
-		if (camTA->CameraSettings && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(camTA->CameraSettings), true))
+		if (IsValidUObject(camTA->CameraSettings, true) && !camTA->CameraSettings->bDeleteMe)
 		{
 			return camTA->CameraSettings;
 		}
 		if (outPri)
 		{
-			if (outPri->PersistentCamera && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(outPri->PersistentCamera), true))
+			if (IsValidUObject(outPri->PersistentCamera, true) && !outPri->PersistentCamera->bDeleteMe)
 			{
 				return outPri->PersistentCamera;
 			}
-			if (outPri->Camera && IsAddressAccessValid<ACameraSettingsActor_TA>(reinterpret_cast<uintptr_t>(outPri->Camera), true))
+			if (IsValidUObject(outPri->Camera, true) && !outPri->Camera->bDeleteMe)
 			{
 				return outPri->Camera;
 			}
@@ -147,12 +147,16 @@ namespace
 
 	void ApplyCameraPre(UObject* caller)
 	{
-		if (!caller || !IsAddressAccessValid<ACamera>(reinterpret_cast<uintptr_t>(caller), true))
+		if (!IsValidUObject(caller, true))
 		{
 			return;
 		}
 
 		ACamera* cam = reinterpret_cast<ACamera*>(caller);
+		if (cam->bDeleteMe)
+		{
+			return;
+		}
 		UClass* taClass = ACamera_TA::StaticClass();
 		const bool isGameCam = (taClass != nullptr) && cam->IsA(taClass);
 
@@ -315,12 +319,16 @@ namespace
 
 	void ApplyCameraPost(UObject* caller)
 	{
-		if (!caller || !IsAddressAccessValid<ACamera>(reinterpret_cast<uintptr_t>(caller), true))
+		if (!IsValidUObject(caller, true))
 		{
 			return;
 		}
 
 		ACamera* cam = reinterpret_cast<ACamera*>(caller);
+		if (cam->bDeleteMe)
+		{
+			return;
+		}
 		UClass* taClass = ACamera_TA::StaticClass();
 		const bool isGameCam = (taClass != nullptr) && cam->IsA(taClass);
 
