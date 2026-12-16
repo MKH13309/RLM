@@ -489,11 +489,11 @@ void CameraMod::RenderTab()
 	}
 
 	ImGui::Separator();
-	ImGui::PushItemWidth(190.0f);
+	const float avail = ImGui::GetContentRegionAvail().x;
+	const float itemWidth = (avail - 125.0f > 60.0f) ? (avail - 125.0f) : 60.0f;
+	ImGui::PushItemWidth(itemWidth);
 
 	changed |= ImGui::SliderFloat("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
-	ImGui::SameLine();
-	changed |= ImGui::Checkbox("Lock", &uiState.lockFov);
 
 	for (const SliderSpec& spec : kCameraSliders)
 	{
@@ -501,6 +501,7 @@ void CameraMod::RenderTab()
 	}
 
 	ImGui::PopItemWidth();
+	changed |= ImGui::Checkbox("Lock FOV", &uiState.lockFov);
 
 	if (changed || triggerReset || triggerSync)
 	{

@@ -890,14 +890,19 @@ void CarMod::RenderTab()
 		triggerReset = true;
 	}
 
+	const float avail = ImGui::GetContentRegionAvail().x;
 	changed |= ImGui::Checkbox("180 Flip", &uiState.turn180);
 	ImGui::SameLine();
 	changed |= ImGui::Checkbox("Hide Wheels", &uiState.hideWheels);
-	ImGui::SameLine();
+	if (avail >= 245.0f)
+	{
+		ImGui::SameLine();
+	}
 	changed |= ImGui::Checkbox("Spin", &uiState.spinCar);
 
 	ImGui::Separator();
-	ImGui::PushItemWidth(190.0f);
+	const float itemWidth = (avail - 95.0f > 60.0f) ? (avail - 95.0f) : 60.0f;
+	ImGui::PushItemWidth(itemWidth);
 
 	for (const SliderSpec& spec : kCarSliders)
 	{

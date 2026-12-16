@@ -424,7 +424,7 @@ void GUIComponent::InitMainTab()
 	ImGui::Text("RLM v1.0");
 	ImGui::TextDisabled("Insert: toggle menu");
 	ImGui::Separator();
-	if (ImGui::Button("Unhook & Unload"))
+	if (ImGui::Button("Unhook & Unload", ImVec2(-1.0f, 0.0f)))
 	{
 		CameraMod::PrepareUnload();
 		CarMod::PrepareUnload();
@@ -450,6 +450,7 @@ void GUIComponent::Render()
 
 	if (IsOpen)
 	{
+		ImGui::SetNextWindowSizeConstraints(ImVec2(260.0f, 180.0f), ImVec2(1600.0f, 1000.0f));
 		ImGui::SetNextWindowSize(ImVec2(340.0f, 270.0f), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse))
 		{
