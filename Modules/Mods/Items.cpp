@@ -1,25 +1,96 @@
 #include "Items.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace
 {
+	struct ProductEntry
+	{
+		int32_t id = 0;
+		std::string name;
+		std::string slot;
+		std::string displayLabel;
+		std::string searchLower;
+	};
+
+	struct MatchRow
+	{
+		int32_t id = 0;
+		std::string label;
+	};
+
+	constexpr size_t kMaxVisibleMatches = 120;
+
 	std::mutex g_itemsMutex;
 	std::atomic<bool> g_unloading{ false };
 	std::atomic<uint64_t> g_spawnSeq{ 1 };
 
-	char g_idInput[32] = "32";
+	std::vector<ProductEntry> g_catalog;
+	uint64_t g_catalogVersion = 0;
+	bool g_catalogBuilt = false;
+
+	char g_searchInput[128] = "";
+	std::string g_lastQuery;
+	uint64_t g_lastCatalogVersion = 0;
+	bool g_filterInitialized = false;
+	std::vector<MatchRow> g_filteredRows;
+	size_t g_totalMatches = 0;
+	int32_t g_selectedId = 32;
+
 	bool g_spawnRequested = false;
 	int32_t g_pendingProductId = 0;
 	std::string g_statusText;
 	bool g_statusIsError = false;
+
+	std::string ToLowerAscii(const std::string& s)
+	{
+		std::string out = s;
+		for (char& ch : out)
+		{
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		return out;
+	}
+
+	std::string SafeReadFString(const FString& s)
+	{
+		if (s.empty())
+		{
+			return "";
+		}
+		const wchar_t* ptr = s.c_str();
+		if (!IsAddressAccessValid<wchar_t>(reinterpret_cast<uintptr_t>(ptr), false))
+		{
+			return "";
+		}
+		return s.ToString();
+	}
+
+	bool ParsePositiveInt(const char* text, size_t len, int32_t& outVal)
+	{
+		if (!text || len == 0)
+		{
+			return false;
+		}
+		int32_t val = 0;
+		const auto res = std::from_chars(text, text + len, val);
+		if (res.ec == std::errc{} && res.ptr == text + len && val > 0)
+		{
+			outVal = val;
+			return true;
+		}
+		return false;
+	}
 
 	template<typename T>
 	T* TryCastActiveObject(UObject* obj)
@@ -134,6 +205,111 @@ namespace
 		return bestDb;
 	}
 
+	std::string ReadProductName(UProduct_TA* productDef, int32_t productId)
+	{
+		if (IsValidUObject(productDef, false))
+		{
+			std::string s = SafeReadFString(productDef->LongLabel);
+			if (!s.empty())
+			{
+				return s;
+			}
+			s = SafeReadFString(productDef->AsciiLabel);
+			if (!s.empty())
+			{
+				return s;
+			}
+			s = SafeReadFString(productDef->Label);
+			if (!s.empty())
+			{
+				return s;
+			}
+		}
+		return (productId > 0) ? ("ID " + std::to_string(productId)) : "";
+	}
+
+	std::string ReadSlotName(UProduct_TA* productDef)
+	{
+		if (!IsValidUObject(productDef, false))
+		{
+			return "";
+		}
+		UProductSlot_TA* slot = productDef->Slot;
+		if (!IsValidUObject(slot, false))
+		{
+			return "";
+		}
+		return SafeReadFString(slot->Label);
+	}
+
+	void TryBuildCatalog()
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			if (g_catalogBuilt)
+			{
+				return;
+			}
+		}
+
+		UProductDatabase_TA* db = FindProductDatabase();
+		if (!IsValidUObject(db, false) || db->Products_New.size() <= 0)
+		{
+			return;
+		}
+
+		const int32_t count = db->Products_New.size();
+		std::vector<ProductEntry> built;
+		built.reserve(static_cast<size_t>(count));
+
+		for (int32_t i = 1; i < count; ++i)
+		{
+			UProduct_TA* entry = db->Products_New.at(i);
+			if (!IsValidUObject(entry, false))
+			{
+				continue;
+			}
+
+			const std::string name = ReadProductName(entry, 0);
+			if (name.empty())
+			{
+				continue;
+			}
+
+			ProductEntry item;
+			item.id = i;
+			item.name = name;
+			item.slot = ReadSlotName(entry);
+
+			if (!item.slot.empty())
+			{
+				item.displayLabel = item.name + "  [" + item.slot + "]  #" + std::to_string(item.id);
+			}
+			else
+			{
+				item.displayLabel = item.name + "  #" + std::to_string(item.id);
+			}
+
+			item.searchLower = ToLowerAscii(item.displayLabel);
+			built.push_back(std::move(item));
+		}
+
+		if (built.empty())
+		{
+			return;
+		}
+
+		const size_t indexedCount = built.size();
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			g_catalog = std::move(built);
+			g_catalogBuilt = true;
+			++g_catalogVersion;
+		}
+
+		Console.Write("[RLM Items] Indexed " + std::to_string(indexedCount) + " products.");
+	}
+
 	UProduct_TA* FindProductById(UProductDatabase_TA* db, int32_t productId)
 	{
 		if (!IsValidUObject(db, false))
@@ -141,52 +317,24 @@ namespace
 			return nullptr;
 		}
 
-		UProduct_TA* getProd = nullptr;
+		if (productId >= 0 && productId < db->Products_New.size())
+		{
+			UProduct_TA* direct = db->Products_New.at(productId);
+			if (IsValidUObject(direct, false))
+			{
+				return direct;
+			}
+		}
+
 		if (Instances.FindStaticFunction("Function TAGame.ProductDatabase_TA.GetProduct"))
 		{
-			getProd = db->GetProduct(productId);
+			UProduct_TA* getProd = db->GetProduct(productId);
 			if (IsValidUObject(getProd, false))
 			{
 				return getProd;
 			}
 		}
 
-		UProduct_TA* direct = nullptr;
-		if (productId >= 0 && productId < db->Products_New.size())
-		{
-			direct = db->Products_New.at(productId);
-			if (IsValidUObject(direct, false))
-			{
-				const int32_t directId = direct->GetID();
-				if (directId == productId || directId == 0)
-				{
-					return direct;
-				}
-			}
-		}
-
-		const int32_t count = db->Products_New.size();
-		int32_t validSampleCount = 0;
-		for (int32_t i = 0; i < count; ++i)
-		{
-			UProduct_TA* entry = db->Products_New.at(i);
-			if (!IsValidUObject(entry, false))
-			{
-				continue;
-			}
-			++validSampleCount;
-			if (entry->GetID() == productId)
-			{
-				return entry;
-			}
-		}
-
-		Console.Write(
-			"[RLM Items] Diag db=" + db->GetFullName() +
-			" size=" + std::to_string(count) +
-			" validEntries=" + std::to_string(validSampleCount) +
-			" getProd=" + to_hex(reinterpret_cast<uintptr_t>(getProd)) +
-			" direct=" + to_hex(reinterpret_cast<uintptr_t>(direct)));
 		return nullptr;
 	}
 
@@ -206,26 +354,6 @@ namespace
 			id.LowerBits = 1ULL;
 		}
 		return id;
-	}
-
-	std::string ReadProductName(UProduct_TA* productDef, int32_t productId)
-	{
-		if (IsValidUObject<UProduct_TA>(productDef, false))
-		{
-			if (!productDef->LongLabel.empty())
-			{
-				return productDef->LongLabel.ToString();
-			}
-			if (!productDef->AsciiLabel.empty())
-			{
-				return productDef->AsciiLabel.ToString();
-			}
-			if (!productDef->Label.empty())
-			{
-				return productDef->Label.ToString();
-			}
-		}
-		return "ID " + std::to_string(productId);
 	}
 
 	void SetStatus(const std::string& text, bool isError)
@@ -258,12 +386,8 @@ namespace
 		{
 			const std::string msg = "Unknown ID " + std::to_string(productId);
 			SetStatus(msg, true);
-			Console.Write("[RLM Items] " + msg + " (dbCount=" + std::to_string(db->Products_New.size()) + ")");
+			Console.Write("[RLM Items] " + msg);
 			return;
-		}
-		if (!db || db->Products_New.size() <= 0)
-		{
-			Console.Write("[RLM Items] ProductDatabase empty/null, attempting direct spawn for ID " + std::to_string(productId));
 		}
 
 		FOnlineProductData productData{};
@@ -286,7 +410,7 @@ namespace
 
 		if (drops && Instances.FindStaticFunction("Function TAGame.GFxData_ContainerDrops_TA.CreateTempOnlineProduct"))
 		{
-			if (IsValidUObject<UOnlineProduct_TA>(utilProduct, false))
+			if (IsValidUObject(utilProduct, false))
 			{
 				FOnlineProductData tempData = utilProduct->InstanceOnlineProductData();
 				onlineProduct = drops->CreateTempOnlineProduct(tempData);
@@ -296,12 +420,12 @@ namespace
 				onlineProduct = drops->CreateTempOnlineProduct(productData);
 			}
 		}
-		else if (IsValidUObject<UOnlineProduct_TA>(utilProduct, false))
+		else if (IsValidUObject(utilProduct, false))
 		{
 			onlineProduct = utilProduct;
 		}
 
-		if (!IsValidUObject<UOnlineProduct_TA>(onlineProduct, false))
+		if (!IsValidUObject(onlineProduct, false))
 		{
 			if (Instances.FindStaticFunction("Function TAGame.SaveData_TA.GiveOnlineProductData"))
 			{
@@ -309,7 +433,7 @@ namespace
 			}
 		}
 
-		if (!IsValidUObject<UOnlineProduct_TA>(onlineProduct, false))
+		if (!IsValidUObject(onlineProduct, false))
 		{
 			SetStatus("Spawn failed", true);
 			Console.Write("[RLM Items] Failed to create OnlineProduct for ID " + std::to_string(productId));
@@ -322,7 +446,7 @@ namespace
 		saveData->OnNewOnlineProduct(onlineProduct, emptyMsg);
 		saveData->EventNewOnlineProduct(saveData, onlineProduct, emptyMsg);
 
-		if (IsValidUObject<UOnlineProductStoreSet_TA>(saveData->OnlineProductSet, false))
+		if (IsValidUObject(saveData->OnlineProductSet, false))
 		{
 			saveData->OnlineProductSet->Add(onlineProduct);
 		}
@@ -333,12 +457,97 @@ namespace
 		Console.Write("[RLM Items] " + status);
 	}
 
+	std::vector<std::string> SplitLowerTokens(const std::string& query)
+	{
+		std::vector<std::string> tokens;
+		const std::string lower = ToLowerAscii(query);
+		size_t start = 0;
+		while (start < lower.size())
+		{
+			while (start < lower.size() && std::isspace(static_cast<unsigned char>(lower[start])))
+			{
+				++start;
+			}
+			if (start >= lower.size())
+			{
+				break;
+			}
+			size_t end = start;
+			while (end < lower.size() && !std::isspace(static_cast<unsigned char>(lower[end])))
+			{
+				++end;
+			}
+			tokens.push_back(lower.substr(start, end - start));
+			start = end;
+		}
+		return tokens;
+	}
+
+	void RebuildFilteredLocked(const std::string& query, bool autoSelectFirst)
+	{
+		g_filteredRows.clear();
+		g_totalMatches = 0;
+
+		const std::vector<std::string> tokens = SplitLowerTokens(query);
+		int32_t exactQueryId = 0;
+		const bool hasExactId = ParsePositiveInt(query.c_str(), query.size(), exactQueryId);
+
+		if (hasExactId)
+		{
+			for (const ProductEntry& entry : g_catalog)
+			{
+				if (entry.id == exactQueryId)
+				{
+					g_filteredRows.push_back({ entry.id, entry.displayLabel });
+					++g_totalMatches;
+					break;
+				}
+			}
+		}
+
+		for (const ProductEntry& entry : g_catalog)
+		{
+			if (hasExactId && entry.id == exactQueryId)
+			{
+				continue;
+			}
+
+			bool matched = true;
+			for (const std::string& tok : tokens)
+			{
+				if (entry.searchLower.find(tok) == std::string::npos)
+				{
+					matched = false;
+					break;
+				}
+			}
+
+			if (!matched)
+			{
+				continue;
+			}
+
+			++g_totalMatches;
+			if (g_filteredRows.size() < kMaxVisibleMatches)
+			{
+				g_filteredRows.push_back({ entry.id, entry.displayLabel });
+			}
+		}
+
+		if (autoSelectFirst && !g_filteredRows.empty())
+		{
+			g_selectedId = g_filteredRows.front().id;
+		}
+	}
+
 	void OnInteractionTickPre(PreEvent&)
 	{
 		if (g_unloading.load())
 		{
 			return;
 		}
+
+		TryBuildCatalog();
 
 		int32_t pendingId = 0;
 		{
@@ -361,6 +570,14 @@ void ItemsMod::Initialize()
 	{
 		std::lock_guard<std::mutex> lock(g_itemsMutex);
 		g_unloading.store(false);
+		g_catalog.clear();
+		g_catalogBuilt = false;
+		g_catalogVersion = 0;
+		g_filteredRows.clear();
+		g_totalMatches = 0;
+		g_filterInitialized = false;
+		g_lastQuery.clear();
+		g_lastCatalogVersion = 0;
 		g_spawnRequested = false;
 		g_pendingProductId = 0;
 		g_statusText.clear();
@@ -392,42 +609,111 @@ bool ItemsMod::IsRestorePending()
 
 void ItemsMod::RenderSection()
 {
-	const float cardH = ImGui::GetFrameHeightWithSpacing() * 2.0f + ImGui::GetStyle().WindowPadding.y * 2.0f + 10.0f;
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const float cardH = 166.0f;
 
 	if (GUIComponent::BeginCard("##loadout_spawner", "Item Spawner", 0.0f, cardH))
 	{
-		bool submit = false;
+		const float availW = ImGui::GetContentRegionAvail().x;
+		const float btnW = 90.0f;
+		const float inputW = (availW - btnW - style.ItemSpacing.x > 120.0f) ? (availW - btnW - style.ItemSpacing.x) : 120.0f;
+
+		ImGui::PushItemWidth(inputW);
+		const bool enterPressed = ImGui::InputTextWithHint(
+			"##item_search",
+			"search item name or id (e.g. gold rush, 32)",
+			g_searchInput,
+			sizeof(g_searchInput),
+			ImGuiInputTextFlags_EnterReturnsTrue);
+		ImGui::PopItemWidth();
+
+		ImGui::SameLine();
+		const bool spawnClicked = ImGui::Button("Spawn", ImVec2(btnW, 0.0f));
+
+		std::vector<MatchRow> rowsCopy;
+		size_t totalMatchesCopy = 0;
+		int32_t selectedIdCopy = 0;
+		bool catalogReady = false;
 		std::string statusCopy;
 		bool statusErrCopy = false;
 
 		{
 			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			const std::string curQuery(g_searchInput);
+			const bool queryChanged = (!g_filterInitialized || curQuery != g_lastQuery);
+			const bool catalogChanged = (g_catalogVersion != g_lastCatalogVersion);
+
+			if (g_catalogBuilt && (queryChanged || catalogChanged))
+			{
+				RebuildFilteredLocked(curQuery, queryChanged);
+				g_lastQuery = curQuery;
+				g_lastCatalogVersion = g_catalogVersion;
+				g_filterInitialized = true;
+			}
+
+			rowsCopy = g_filteredRows;
+			totalMatchesCopy = g_totalMatches;
+			selectedIdCopy = g_selectedId;
+			catalogReady = g_catalogBuilt;
 			statusCopy = g_statusText;
 			statusErrCopy = g_statusIsError;
 		}
 
-		ImGui::AlignTextToFramePadding();
-		ImGui::TextUnformatted("ID");
-		ImGui::SameLine();
-
-		ImGui::PushItemWidth(110.0f);
-		submit |= ImGui::InputText(
-			"##item_id",
-			g_idInput,
-			sizeof(g_idInput),
-			ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
-		ImGui::PopItemWidth();
-
-		ImGui::SameLine();
-		if (ImGui::Button("Spawn", ImVec2(90.0f, 0.0f)))
+		int32_t spawnId = 0;
+		if (enterPressed || spawnClicked)
 		{
-			submit = true;
+			int32_t parsedId = 0;
+			const size_t len = std::strlen(g_searchInput);
+			if (ParsePositiveInt(g_searchInput, len, parsedId))
+			{
+				spawnId = parsedId;
+			}
+			else if (selectedIdCopy > 0)
+			{
+				spawnId = selectedIdCopy;
+			}
+			else if (!rowsCopy.empty())
+			{
+				spawnId = rowsCopy.front().id;
+			}
 		}
+
+		const float footerReserve = ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
+		const float listAvailH = ImGui::GetContentRegionAvail().y - footerReserve;
+		const float listH = (listAvailH > 46.0f) ? listAvailH : 46.0f;
+
+		if (ImGui::BeginChild("##item_matches", ImVec2(0.0f, listH), true))
+		{
+			if (!catalogReady)
+			{
+				ImGui::TextDisabled("Loading product catalog...");
+			}
+			else if (rowsCopy.empty())
+			{
+				ImGui::TextDisabled("No matching items");
+			}
+			else
+			{
+				for (const MatchRow& row : rowsCopy)
+				{
+					const bool selected = (row.id == selectedIdCopy);
+					if (ImGui::Selectable(row.label.c_str(), selected))
+					{
+						selectedIdCopy = row.id;
+						std::lock_guard<std::mutex> lock(g_itemsMutex);
+						g_selectedId = row.id;
+					}
+					if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+					{
+						spawnId = row.id;
+					}
+				}
+			}
+		}
+		ImGui::EndChild();
 
 		if (!statusCopy.empty())
 		{
-			ImGui::SameLine();
-			ImGui::AlignTextToFramePadding();
 			if (statusErrCopy)
 			{
 				ImGui::TextColored(ImVec4(0.92f, 0.42f, 0.42f, 1.00f), "%s", statusCopy.c_str());
@@ -437,26 +723,25 @@ void ItemsMod::RenderSection()
 				ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.00f), "%s", statusCopy.c_str());
 			}
 		}
-
-		if (submit)
+		else if (catalogReady)
 		{
-			int32_t parsedId = 0;
-			const size_t len = std::strlen(g_idInput);
-			const auto res = std::from_chars(g_idInput, g_idInput + len, parsedId);
-			if (res.ec == std::errc{} && res.ptr == g_idInput + len && parsedId > 0)
+			ImGui::TextDisabled("%zu matches  (double click or Spawn)", totalMatchesCopy);
+		}
+		else
+		{
+			ImGui::TextDisabled("Ready");
+		}
+
+		if (spawnId > 0)
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			if (!g_unloading.load())
 			{
-				std::lock_guard<std::mutex> lock(g_itemsMutex);
-				if (!g_unloading.load())
-				{
-					g_pendingProductId = parsedId;
-					g_spawnRequested = true;
-					g_statusText = "Spawning...";
-					g_statusIsError = false;
-				}
-			}
-			else
-			{
-				SetStatus("Invalid ID", true);
+				g_pendingProductId = spawnId;
+				g_selectedId = spawnId;
+				g_spawnRequested = true;
+				g_statusText = "Spawning...";
+				g_statusIsError = false;
 			}
 		}
 	}
