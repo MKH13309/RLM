@@ -180,6 +180,66 @@ namespace
 		g_transSaved = {};
 	}
 
+	USkelControlSingleBone* FindSkelControlForBone(UCarMeshComponent_TA* mesh, const wchar_t* boneName)
+	{
+		if (!mesh || !IsValidUObject(mesh->Animations) || !mesh->Animations->IsA(UAnimTree::StaticClass()))
+		{
+			return nullptr;
+		}
+		UAnimTree* tree = reinterpret_cast<UAnimTree*>(mesh->Animations);
+		const FName target(boneName);
+		for (int i = 0; i < tree->SkelControlLists.size(); ++i)
+		{
+			if (tree->SkelControlLists[i].BoneName == target)
+			{
+				USkelControlBase* ctrl = tree->SkelControlLists[i].ControlHead;
+				while (IsValidUObject(ctrl, true))
+				{
+					if (ctrl->IsA(USkelControlSingleBone::StaticClass()))
+					{
+						return reinterpret_cast<USkelControlSingleBone*>(ctrl);
+					}
+					ctrl = ctrl->NextControl;
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	USkelControlSingleBone* ResolveWheelSteerControl(UCarMeshComponent_TA* mesh, int index)
+	{
+		if (!mesh || index < 0 || index >= mesh->WheelControls.size())
+		{
+			return nullptr;
+		}
+		USkelControlSingleBone* steer = mesh->WheelControls[index].SteerControl;
+		if (IsValidUObject(steer, true))
+		{
+			return steer;
+		}
+		static constexpr const wchar_t* kPivotBones[4] =
+		{
+			L"FL_Pivot_jnt",
+			L"FR_Pivot_jnt",
+			L"BL_Pivot_jnt",
+			L"BR_Pivot_jnt"
+		};
+		if (index < 4)
+		{
+			USkelControlSingleBone* pivot = FindSkelControlForBone(mesh, kPivotBones[index]);
+			if (pivot)
+			{
+				return pivot;
+			}
+		}
+		USkelControlSingleBone* roll = mesh->WheelControls[index].RollControl;
+		if (IsValidUObject(roll, true))
+		{
+			return roll;
+		}
+		return nullptr;
+	}
+
 	void RestoreGameSkelControls(UCarMeshComponent_TA* mesh)
 	{
 		if (!IsValidUObject(mesh, true) || !mesh->bAttached)
@@ -208,7 +268,7 @@ namespace
 		RestoreSkelControl(mesh->ChassisSpringControl, chassisSaved);
 		for (int i = 0; i < ctrlCount; ++i)
 		{
-			RestoreSkelControl(mesh->WheelControls[i].SteerControl, steerSaved[i]);
+			RestoreSkelControl(ResolveWheelSteerControl(mesh, i), steerSaved[i]);
 			RestoreSkelControl(mesh->WheelControls[i].TranslationControl, transSaved[i]);
 		}
 	}
@@ -307,11 +367,12 @@ namespace
 			{
 				msg += " tr=NULL";
 			}
-			if (wc.SteerControl && IsValidUObject(wc.SteerControl))
+			USkelControlSingleBone* resolved = ResolveWheelSteerControl(mesh, i);
+			if (resolved)
 			{
-				msg += " st(" + std::to_string(static_cast<int>(wc.SteerControl->BoneRotationSpace)) + "," +
-					std::to_string(wc.SteerControl->bAddRotation) + "," +
-					std::to_string(static_cast<int>(wc.SteerControl->ControlStrength * 100)) + ")";
+				msg += " st(" + std::to_string(static_cast<int>(resolved->BoneRotationSpace)) + "," +
+					std::to_string(resolved->bAddRotation) + "," +
+					std::to_string(static_cast<int>(resolved->ControlStrength * 100)) + ")";
 			}
 			else
 			{
@@ -421,7 +482,7 @@ namespace
 				SaveSkelControl(mesh->ChassisSpringControl, g_chassisSaved);
 				for (int i = 0; i < ctrlCount; ++i)
 				{
-					SaveSkelControl(mesh->WheelControls[i].SteerControl, g_steerSaved[i]);
+					SaveSkelControl(ResolveWheelSteerControl(mesh, i), g_steerSaved[i]);
 					SaveSkelControl(mesh->WheelControls[i].TranslationControl, g_transSaved[i]);
 				}
 				g_gameSkelDirty = true;
@@ -545,7 +606,7 @@ namespace
 		{
 			UWheel_TA* wheel = mesh->WheelControls[i].Wheel;
 			USkelControlSingleBone* transCtrl = mesh->WheelControls[i].TranslationControl;
-			USkelControlSingleBone* steer = mesh->WheelControls[i].SteerControl;
+			USkelControlSingleBone* steer = ResolveWheelSteerControl(mesh, i);
 
 			if (IsValidUObject(wheel) && IsValidUObject(transCtrl, true))
 			{
@@ -610,9 +671,12 @@ namespace
 			};
 
 			FRotator wRot = wheelBase[i].rotation;
-			if (i >= ctrlCount)
+			if (!ResolveWheelSteerControl(mesh, i))
 			{
-				wRot.Roll += camberUnits;
+				const bool isRight = (i == 1 || i == 3);
+				wRot.Pitch += isRight ? -addPitch : addPitch;
+				wRot.Yaw += addYaw;
+				wRot.Roll += (isRight ? -addRoll : addRoll) + camberUnits;
 			}
 
 			WritePrimitiveTransform(w, wRot, wheelBase[i].translation, wScale3D);
