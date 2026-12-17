@@ -507,6 +507,7 @@ void GUIComponent::InitMainTab()
 			CarMod::PrepareUnload();
 			PaintMod::PrepareUnload();
 			ItemsMod::PrepareUnload();
+			RenderMod::PrepareUnload();
 			g_unloadRequested.store(true);
 		}
 	}
@@ -541,14 +542,14 @@ void GUIComponent::Render()
 	if (IsOpen)
 	{
 		static int s_activeTab = 0;
-		const char* tabLabels[] = { "Camera", "Car", "Loadout", "Misc" };
+		const char* tabLabels[] = { "Camera", "Car", "Loadout", "Render", "Misc" };
 
 		ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f, 400.0f), ImVec2(1600.0f, 1000.0f));
 		ImGui::SetNextWindowSize(ImVec2(760.0f, 550.0f), ImGuiCond_FirstUseEver);
 		if (ImGui::Begin("RLM", &IsOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 		{
 			const ImGuiStyle& style = ImGui::GetStyle();
-			const int tabCount = 4;
+			const int tabCount = 5;
 			const float availW = ImGui::GetContentRegionAvail().x;
 			const float tabW = (availW - style.ItemSpacing.x * static_cast<float>(tabCount - 1)) / static_cast<float>(tabCount);
 			const float btnW = (tabW > 60.0f) ? tabW : 60.0f;
@@ -598,6 +599,10 @@ void GUIComponent::Render()
 			{
 				ItemsMod::RenderSection();
 				PaintMod::RenderTab();
+			}
+			else if (s_activeTab == 3)
+			{
+				RenderMod::RenderTab();
 			}
 			else
 			{

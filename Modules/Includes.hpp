@@ -4,3 +4,4 @@
 #include "Mods/Car.hpp"
 #include "Mods/Paint.hpp"
 #include "Mods/Items.hpp"
+#include "Mods/Render.hpp"

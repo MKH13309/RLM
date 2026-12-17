@@ -204,7 +204,7 @@ void EventsComponent::DetachDetour()
 {
 	if (IsDetoured())
 	{
-		for (int i = 0; i < 10 && (CameraMod::IsRestorePending() || CarMod::IsRestorePending() || PaintMod::IsRestorePending() || ItemsMod::IsRestorePending()); ++i)
+		for (int i = 0; i < 10 && (CameraMod::IsRestorePending() || CarMod::IsRestorePending() || PaintMod::IsRestorePending() || ItemsMod::IsRestorePending() || RenderMod::IsRestorePending()); ++i)
 		{
 			Sleep(5);
 		}
@@ -404,6 +404,7 @@ void EventsComponent::Initialize()
 	CarMod::Initialize();
 	PaintMod::Initialize();
 	ItemsMod::Initialize();
+	RenderMod::Initialize();
 
 	Console.Write(GetNameFormatted() + std::to_string(PreHookedEvents.size()) + " Pre-Hook(s) Initialized!");
 	Console.Write(GetNameFormatted() + std::to_string(PostHookedEvents.size()) + " Post-Hook(s) Initialized!");
