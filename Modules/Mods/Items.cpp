@@ -100,6 +100,13 @@ namespace
 	bool g_titleSpawnRequested = false;
 	std::string g_pendingTitleId;
 
+	USaveData_TA* g_cachedSaveData = nullptr;
+	UProductDatabase_TA* g_cachedProductDb = nullptr;
+	UTitleConfig_X* g_cachedTitleConfig = nullptr;
+	UGFxData_ContainerDrops_TA* g_cachedDrops = nullptr;
+	UGFxData_PlayerTitles_TA* g_cachedPlayerTitles = nullptr;
+	FName g_cachedTitleIdKey{};
+
 	std::string g_statusText;
 	bool g_statusIsError = false;
 
@@ -166,10 +173,28 @@ namespace
 		return false;
 	}
 
-	template<typename T>
-	T* TryCastActiveObject(UObject* obj)
+	UClass* GetCachedStaticClass(UClass*& slot, const char* fullName)
 	{
-		if (!IsValidUObject(obj, false) || !obj->IsA<T>())
+		if (!slot)
+		{
+			slot = Instances.FindStaticClass(fullName);
+		}
+		return slot;
+	}
+
+	UFunction* GetCachedStaticFunction(UFunction*& slot, const char* fullName)
+	{
+		if (!slot)
+		{
+			slot = Instances.FindStaticFunction(fullName);
+		}
+		return slot;
+	}
+
+	template<typename T>
+	T* TryValidateMatchedObject(UObject* obj)
+	{
+		if (!IsValidUObject(obj, false))
 		{
 			return nullptr;
 		}
@@ -177,19 +202,21 @@ namespace
 		{
 			return nullptr;
 		}
-		T* typed = static_cast<T*>(obj);
-		if (!IsValidUObject(typed, false))
-		{
-			return nullptr;
-		}
-		return typed;
+		return static_cast<T*>(obj);
 	}
 
 	template<typename T>
-	T* FindActiveObject()
+	T* FastFindActiveObject(const char* classFullName, UClass*& classSlot, T*& cacheSlot)
 	{
+		if (IsValidUObject(cacheSlot, false))
+		{
+			return cacheSlot;
+		}
+		cacheSlot = nullptr;
+
+		UClass* targetClass = GetCachedStaticClass(classSlot, classFullName);
 		TArray<UObject*>* objects = UObject::GObjObjects();
-		if (!objects)
+		if (!targetClass || !objects)
 		{
 			return nullptr;
 		}
@@ -197,8 +224,14 @@ namespace
 		const int32_t count = objects->size();
 		for (int32_t i = count - 1; i >= 0; --i)
 		{
-			if (T* typed = TryCastActiveObject<T>(objects->at(i)))
+			UObject* obj = objects->at(i);
+			if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class || !obj->IsA(targetClass))
 			{
+				continue;
+			}
+			if (T* typed = TryValidateMatchedObject<T>(obj))
+			{
+				cacheSlot = typed;
 				return typed;
 			}
 		}
@@ -208,41 +241,93 @@ namespace
 
 	USaveData_TA* FindSaveData()
 	{
+		if (IsValidUObject(g_cachedSaveData, false) && IsValidUObject(g_cachedSaveData->OnlineProductSet, false))
+		{
+			return g_cachedSaveData;
+		}
+		g_cachedSaveData = nullptr;
+
 		TArray<UObject*>* objects = UObject::GObjObjects();
 		if (!objects)
 		{
 			return nullptr;
 		}
 
+		static UClass* saveMgrClass = nullptr;
+		static UClass* saveDataClass = nullptr;
+		UClass* mgrCls = GetCachedStaticClass(saveMgrClass, "Class TAGame.SaveGameManager_TA");
+		UClass* sdCls = GetCachedStaticClass(saveDataClass, "Class TAGame.SaveData_TA");
+
 		const int32_t count = objects->size();
-		for (int32_t i = count - 1; i >= 0; --i)
+		if (mgrCls)
 		{
-			USaveGameManager_TA* mgr = TryCastActiveObject<USaveGameManager_TA>(objects->at(i));
-			if (mgr && IsValidUObject(mgr->SaveData, false) && IsValidUObject(mgr->SaveData->OnlineProductSet, false))
+			for (int32_t i = count - 1; i >= 0; --i)
 			{
-				return mgr->SaveData;
+				UObject* obj = objects->at(i);
+				if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class || !obj->IsA(mgrCls))
+				{
+					continue;
+				}
+				USaveGameManager_TA* mgr = TryValidateMatchedObject<USaveGameManager_TA>(obj);
+				if (mgr && IsValidUObject(mgr->SaveData, false) && IsValidUObject(mgr->SaveData->OnlineProductSet, false))
+				{
+					g_cachedSaveData = mgr->SaveData;
+					return g_cachedSaveData;
+				}
 			}
 		}
 
-		for (int32_t i = count - 1; i >= 0; --i)
+		if (sdCls)
 		{
-			USaveData_TA* sd = TryCastActiveObject<USaveData_TA>(objects->at(i));
-			if (sd && IsValidUObject(sd->OnlineProductSet, false))
+			for (int32_t i = count - 1; i >= 0; --i)
 			{
-				return sd;
+				UObject* obj = objects->at(i);
+				if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class || !obj->IsA(sdCls))
+				{
+					continue;
+				}
+				USaveData_TA* sd = TryValidateMatchedObject<USaveData_TA>(obj);
+				if (sd && IsValidUObject(sd->OnlineProductSet, false))
+				{
+					g_cachedSaveData = sd;
+					return g_cachedSaveData;
+				}
 			}
 		}
 
 		return nullptr;
 	}
 
+	UProductDatabase_TA* CallNativeGetProductDB()
+	{
+		static UClass* gameDataClass = nullptr;
+		static UFunction* fnGetProductDB = nullptr;
+		UClass* cls = GetCachedStaticClass(gameDataClass, "Class TAGame.GameData_TA");
+		UFunction* fn = GetCachedStaticFunction(fnGetProductDB, "Function TAGame.GameData_TA.GetProductDB");
+		if (!cls || !fn)
+		{
+			return nullptr;
+		}
+
+		fn->FunctionFlags |= kFuncNativeFlag;
+		UGameData_TA_execGetProductDB_Params params{};
+		cls->ProcessEvent(fn, &params, nullptr);
+		return params.ReturnValue;
+	}
+
 	UProductDatabase_TA* FindProductDatabase()
 	{
-		if (UGameData_TA::StaticClass() && Instances.FindStaticFunction("Function TAGame.GameData_TA.GetProductDB"))
+		if (IsValidUObject(g_cachedProductDb, false) && g_cachedProductDb->Products_New.size() > 0)
 		{
-			UProductDatabase_TA* db = UGameData_TA::GetProductDB();
+			return g_cachedProductDb;
+		}
+		g_cachedProductDb = nullptr;
+
+		if (UProductDatabase_TA* db = CallNativeGetProductDB())
+		{
 			if (IsValidUObject(db, false) && db->Products_New.size() > 0)
 			{
+				g_cachedProductDb = db;
 				return db;
 			}
 		}
@@ -253,13 +338,20 @@ namespace
 			return nullptr;
 		}
 
+		static UClass* dbClass = nullptr;
+		UClass* cls = GetCachedStaticClass(dbClass, "Class TAGame.ProductDatabase_TA");
+		if (!cls)
+		{
+			return nullptr;
+		}
+
 		UProductDatabase_TA* bestDb = nullptr;
 		int32_t bestCount = -1;
 		const int32_t count = objects->size();
 		for (int32_t i = count - 1; i >= 0; --i)
 		{
 			UObject* obj = objects->at(i);
-			if (!IsValidUObject(obj, false) || !obj->IsA<UProductDatabase_TA>())
+			if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class || !obj->IsA(cls))
 			{
 				continue;
 			}
@@ -276,16 +368,39 @@ namespace
 			}
 		}
 
+		if (bestDb)
+		{
+			g_cachedProductDb = bestDb;
+		}
 		return bestDb;
+	}
+
+	UGFxData_PlayerTitles_TA* FindPlayerTitlesData()
+	{
+		static UClass* ptClass = nullptr;
+		return FastFindActiveObject<UGFxData_PlayerTitles_TA>("Class TAGame.GFxData_PlayerTitles_TA", ptClass, g_cachedPlayerTitles);
+	}
+
+	UGFxData_ContainerDrops_TA* FindContainerDrops()
+	{
+		static UClass* dropsClass = nullptr;
+		return FastFindActiveObject<UGFxData_ContainerDrops_TA>("Class TAGame.GFxData_ContainerDrops_TA", dropsClass, g_cachedDrops);
 	}
 
 	UTitleConfig_X* FindTitleConfig()
 	{
-		if (UGFxData_PlayerTitles_TA* ptData = FindActiveObject<UGFxData_PlayerTitles_TA>())
+		if (IsValidUObject(g_cachedTitleConfig, false) && g_cachedTitleConfig->Titles.size() > 0)
+		{
+			return g_cachedTitleConfig;
+		}
+		g_cachedTitleConfig = nullptr;
+
+		if (UGFxData_PlayerTitles_TA* ptData = FindPlayerTitlesData())
 		{
 			if (IsValidUObject(ptData->TitleConfig, false) && ptData->TitleConfig->Titles.size() > 0)
 			{
-				return ptData->TitleConfig;
+				g_cachedTitleConfig = ptData->TitleConfig;
+				return g_cachedTitleConfig;
 			}
 		}
 
@@ -295,12 +410,24 @@ namespace
 			return nullptr;
 		}
 
+		static UClass* cfgClass = nullptr;
+		UClass* cls = GetCachedStaticClass(cfgClass, "Class ProjectX.TitleConfig_X");
+		if (!cls)
+		{
+			return nullptr;
+		}
+
 		UTitleConfig_X* bestCfg = nullptr;
 		int32_t bestCount = 0;
 		const int32_t count = objects->size();
 		for (int32_t i = count - 1; i >= 0; --i)
 		{
-			UTitleConfig_X* cfg = TryCastActiveObject<UTitleConfig_X>(objects->at(i));
+			UObject* obj = objects->at(i);
+			if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class || !obj->IsA(cls))
+			{
+				continue;
+			}
+			UTitleConfig_X* cfg = TryValidateMatchedObject<UTitleConfig_X>(obj);
 			if (!cfg)
 			{
 				continue;
@@ -313,6 +440,10 @@ namespace
 			}
 		}
 
+		if (bestCfg)
+		{
+			g_cachedTitleConfig = bestCfg;
+		}
 		return bestCfg;
 	}
 
@@ -639,11 +770,23 @@ namespace
 		g_statusIsError = isError;
 	}
 
+	FName GetCachedTitleIdKey()
+	{
+		if (g_cachedTitleIdKey.IsValid())
+		{
+			return g_cachedTitleIdKey;
+		}
+		g_cachedTitleIdKey = FindNameExactOrInsensitive(L"TitleId");
+		return g_cachedTitleIdKey;
+	}
+
 	UOnlineProduct_TA* CallNativeCreateOnlineProduct(FOnlineProductData& productData)
 	{
-		UClass* utilClass = UProductUtil_TA::StaticClass();
-		UFunction* fn = UFunction::FindFunction("Function TAGame.ProductUtil_TA.CreateOnlineProduct");
-		if (!utilClass || !fn)
+		static UClass* utilClass = nullptr;
+		static UFunction* fnCreate = nullptr;
+		UClass* cls = GetCachedStaticClass(utilClass, "Class TAGame.ProductUtil_TA");
+		UFunction* fn = GetCachedStaticFunction(fnCreate, "Function TAGame.ProductUtil_TA.CreateOnlineProduct");
+		if (!cls || !fn)
 		{
 			return nullptr;
 		}
@@ -654,45 +797,154 @@ namespace
 		std::memset(&params, 0, sizeof(params));
 		std::memcpy(&params.ProductData, &productData, sizeof(productData));
 
-		utilClass->ProcessEvent(fn, &params, nullptr);
+		cls->ProcessEvent(fn, &params, nullptr);
 
 		std::memcpy(&productData, &params.ProductData, sizeof(params.ProductData));
 		return params.ReturnValue;
 	}
 
+	UProductAttribute_TA* CallNativeGetAttribute(UOnlineProduct_TA* product, UClass* attrClass)
+	{
+		if (!product || !attrClass)
+		{
+			return nullptr;
+		}
+		static UFunction* fnGetAttr = nullptr;
+		UFunction* fn = GetCachedStaticFunction(fnGetAttr, "Function TAGame.OnlineProduct_TA.GetAttribute");
+		if (!fn)
+		{
+			return nullptr;
+		}
+
+		fn->FunctionFlags |= kFuncNativeFlag;
+		UOnlineProduct_TA_execGetAttribute_Params params{};
+		params.AttributeClass = attrClass;
+		product->ProcessEvent(fn, &params, nullptr);
+		return params.ReturnValue;
+	}
+
+	UOnlineProduct_TA* CallCreateTempOnlineProduct(UGFxData_ContainerDrops_TA* drops, const FOnlineProductData& data)
+	{
+		if (!drops)
+		{
+			return nullptr;
+		}
+		static UFunction* fnCreateTemp = nullptr;
+		UFunction* fn = GetCachedStaticFunction(fnCreateTemp, "Function TAGame.GFxData_ContainerDrops_TA.CreateTempOnlineProduct");
+		if (!fn)
+		{
+			return nullptr;
+		}
+
+		UGFxData_ContainerDrops_TA_execCreateTempOnlineProduct_Params params;
+		std::memset(&params, 0, sizeof(params));
+		std::memcpy(&params.Data, &data, sizeof(data));
+		drops->ProcessEvent(fn, &params, nullptr);
+		return params.ReturnValue;
+	}
+
+	FOnlineProductData CallInstanceOnlineProductData(UOnlineProduct_TA* product)
+	{
+		static UFunction* fnInstance = nullptr;
+		UFunction* fn = GetCachedStaticFunction(fnInstance, "Function TAGame.OnlineProduct_TA.InstanceOnlineProductData");
+		if (!product || !fn)
+		{
+			return FOnlineProductData{};
+		}
+
+		UOnlineProduct_TA_execInstanceOnlineProductData_Params params;
+		std::memset(&params, 0, sizeof(params));
+		product->ProcessEvent(fn, &params, nullptr);
+		return params.ReturnValue;
+	}
+
 	void GrantOnlineProduct(USaveData_TA* saveData, UOnlineProduct_TA* onlineProduct)
 	{
+		static UFunction* fnGive = nullptr;
+		static UFunction* fnGiveHelper = nullptr;
+		static UFunction* fnOnNew = nullptr;
+		static UFunction* fnEventNew = nullptr;
+		static UFunction* fnCacheAdd = nullptr;
+
 		FString emptyMsg(L"");
-		saveData->eventGiveOnlineProduct(onlineProduct, emptyMsg, 0.0f);
-		saveData->GiveOnlineProductHelper(onlineProduct);
-		saveData->OnNewOnlineProduct(onlineProduct, emptyMsg);
-		saveData->EventNewOnlineProduct(saveData, onlineProduct, emptyMsg);
+
+		if (UFunction* fn = GetCachedStaticFunction(fnGive, "Function TAGame.SaveData_TA.GiveOnlineProduct"))
+		{
+			USaveData_TA_eventGiveOnlineProduct_Params params;
+			std::memset(&params, 0, sizeof(params));
+			params.OnlineProduct = onlineProduct;
+			std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
+			params.SaveDelayInSeconds = 0.0f;
+			saveData->ProcessEvent(fn, &params, nullptr);
+		}
+
+		if (UFunction* fn = GetCachedStaticFunction(fnGiveHelper, "Function TAGame.SaveData_TA.GiveOnlineProductHelper"))
+		{
+			USaveData_TA_execGiveOnlineProductHelper_Params params;
+			std::memset(&params, 0, sizeof(params));
+			params.OnlineProduct = onlineProduct;
+			saveData->ProcessEvent(fn, &params, nullptr);
+		}
+
+		if (UFunction* fn = GetCachedStaticFunction(fnOnNew, "Function TAGame.SaveData_TA.OnNewOnlineProduct"))
+		{
+			USaveData_TA_execOnNewOnlineProduct_Params params;
+			std::memset(&params, 0, sizeof(params));
+			params.OnlineProduct = onlineProduct;
+			std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
+			saveData->ProcessEvent(fn, &params, nullptr);
+		}
+
+		if (UFunction* fn = GetCachedStaticFunction(fnEventNew, "Function TAGame.SaveData_TA.EventNewOnlineProduct"))
+		{
+			USaveData_TA_execEventNewOnlineProduct_Params params;
+			std::memset(&params, 0, sizeof(params));
+			params.Data = saveData;
+			params.OnlineProduct = onlineProduct;
+			std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
+			saveData->ProcessEvent(fn, &params, nullptr);
+		}
 
 		if (IsValidUObject(saveData->OnlineProductSet, false))
 		{
-			saveData->OnlineProductSet->Add(onlineProduct);
+			if (UFunction* fn = GetCachedStaticFunction(fnCacheAdd, "Function TAGame.IdenticalProductCache_TA.Add"))
+			{
+				fn->FunctionFlags |= kFuncNativeFlag;
+				UIdenticalProductCache_TA_execAdd_Params params;
+				std::memset(&params, 0, sizeof(params));
+				params.OnlineProduct = onlineProduct;
+				saveData->OnlineProductSet->ProcessEvent(fn, &params, nullptr);
+			}
 		}
 	}
 
 	void RefreshPlayerTitlesUI(USaveData_TA* saveData, UOnlineProduct_TA* onlineProduct)
 	{
-		TArray<UObject*>* objects = UObject::GObjObjects();
-		if (!objects)
+		UGFxData_PlayerTitles_TA* ptData = FindPlayerTitlesData();
+		if (!ptData)
 		{
 			return;
 		}
 
+		static UFunction* fnHandleNew = nullptr;
+		static UFunction* fnUpdate = nullptr;
 		FString emptyMsg(L"");
-		const int32_t count = objects->size();
-		for (int32_t i = count - 1; i >= 0; --i)
+
+		if (UFunction* fn = GetCachedStaticFunction(fnHandleNew, "Function TAGame.GFxData_PlayerTitles_TA.HandleNewOnlineProduct"))
 		{
-			UGFxData_PlayerTitles_TA* ptData = TryCastActiveObject<UGFxData_PlayerTitles_TA>(objects->at(i));
-			if (!ptData)
-			{
-				continue;
-			}
-			ptData->HandleNewOnlineProduct(saveData, onlineProduct, emptyMsg);
-			ptData->UpdatePlayerTitles();
+			UGFxData_PlayerTitles_TA_execHandleNewOnlineProduct_Params params;
+			std::memset(&params, 0, sizeof(params));
+			params.SaveData = saveData;
+			params.OnlineProduct = onlineProduct;
+			std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
+			ptData->ProcessEvent(fn, &params, nullptr);
+		}
+
+		if (UFunction* fn = GetCachedStaticFunction(fnUpdate, "Function TAGame.GFxData_PlayerTitles_TA.UpdatePlayerTitles"))
+		{
+			UGFxData_PlayerTitles_TA_execUpdatePlayerTitles_Params params;
+			std::memset(&params, 0, sizeof(params));
+			ptData->ProcessEvent(fn, &params, nullptr);
 		}
 	}
 
@@ -703,6 +955,8 @@ namespace
 			SetStatus("Invalid ID", true);
 			return;
 		}
+
+		const auto tStart = std::chrono::steady_clock::now();
 
 		USaveData_TA* saveData = FindSaveData();
 		if (!saveData)
@@ -731,19 +985,19 @@ namespace
 		productData.AddedTimestamp = CurrentUnixSeconds();
 
 		UOnlineProduct_TA* utilProduct = CallNativeCreateOnlineProduct(productData);
-		UGFxData_ContainerDrops_TA* drops = FindActiveObject<UGFxData_ContainerDrops_TA>();
+		UGFxData_ContainerDrops_TA* drops = FindContainerDrops();
 		UOnlineProduct_TA* onlineProduct = nullptr;
 
-		if (drops && Instances.FindStaticFunction("Function TAGame.GFxData_ContainerDrops_TA.CreateTempOnlineProduct"))
+		if (drops)
 		{
 			if (IsValidUObject(utilProduct, false))
 			{
-				FOnlineProductData tempData = utilProduct->InstanceOnlineProductData();
-				onlineProduct = drops->CreateTempOnlineProduct(tempData);
+				FOnlineProductData tempData = CallInstanceOnlineProductData(utilProduct);
+				onlineProduct = CallCreateTempOnlineProduct(drops, tempData);
 			}
 			else
 			{
-				onlineProduct = drops->CreateTempOnlineProduct(productData);
+				onlineProduct = CallCreateTempOnlineProduct(drops, productData);
 			}
 		}
 
@@ -754,9 +1008,18 @@ namespace
 
 		if (!IsValidUObject(onlineProduct, false))
 		{
-			if (Instances.FindStaticFunction("Function TAGame.SaveData_TA.GiveOnlineProductData"))
+			static UFunction* fnGiveData = nullptr;
+			if (UFunction* fn = GetCachedStaticFunction(fnGiveData, "Function TAGame.SaveData_TA.GiveOnlineProductData"))
 			{
-				onlineProduct = saveData->GiveOnlineProductData(productData, FString(L""), 0.0f, false);
+				FString emptyMsg(L"");
+				USaveData_TA_execGiveOnlineProductData_Params params;
+				std::memset(&params, 0, sizeof(params));
+				std::memcpy(&params.NewProductData, &productData, sizeof(productData));
+				std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
+				params.SaveDelayInSeconds = 0.0f;
+				params.bIsRocketPassProduct = false;
+				saveData->ProcessEvent(fn, &params, nullptr);
+				onlineProduct = params.ReturnValue;
 			}
 		}
 
@@ -769,10 +1032,11 @@ namespace
 
 		GrantOnlineProduct(saveData, onlineProduct);
 
+		const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count();
 		const std::string itemName = ReadProductName(productDef, productId);
 		const std::string status = "Spawned: " + itemName + " (#" + std::to_string(productId) + ")";
 		SetStatus(status, false);
-		Console.Write("[RLM Items] " + status);
+		Console.Write("[RLM Items] " + status + " (" + std::to_string(elapsedMs) + " ms)");
 	}
 
 	std::string ResolveTitleDisplayText(const std::string& titleId)
@@ -796,6 +1060,8 @@ namespace
 			return;
 		}
 
+		const auto tStart = std::chrono::steady_clock::now();
+
 		USaveData_TA* saveData = FindSaveData();
 		if (!saveData)
 		{
@@ -813,7 +1079,7 @@ namespace
 			return;
 		}
 
-		FName titleKey = FindNameExactOrInsensitive(L"TitleId");
+		FName titleKey = GetCachedTitleIdKey();
 		if (!titleKey.IsValid())
 		{
 			SetStatus("TitleId attribute unavailable", true);
@@ -839,15 +1105,15 @@ namespace
 		std::memcpy(&productData.Attributes, &attrView, sizeof(attrView));
 
 		UOnlineProduct_TA* utilProduct = CallNativeCreateOnlineProduct(productData);
-		UGFxData_ContainerDrops_TA* drops = FindActiveObject<UGFxData_ContainerDrops_TA>();
+		UGFxData_ContainerDrops_TA* drops = FindContainerDrops();
 		UOnlineProduct_TA* onlineProduct = nullptr;
 
 		if (IsValidUObject(utilProduct, false))
 		{
-			if (drops && Instances.FindStaticFunction("Function TAGame.GFxData_ContainerDrops_TA.CreateTempOnlineProduct"))
+			if (drops)
 			{
-				FOnlineProductData tempData = utilProduct->InstanceOnlineProductData();
-				onlineProduct = drops->CreateTempOnlineProduct(tempData);
+				FOnlineProductData tempData = CallInstanceOnlineProductData(utilProduct);
+				onlineProduct = CallCreateTempOnlineProduct(drops, tempData);
 			}
 			if (!IsValidUObject(onlineProduct, false))
 			{
@@ -862,19 +1128,18 @@ namespace
 			return;
 		}
 
-		bool hasTitleAttr = false;
-		if (UClass* titleAttrCls = UProductAttribute_TitleID_TA::StaticClass())
-		{
-			hasTitleAttr = IsValidUObject(onlineProduct->GetAttribute(titleAttrCls), false);
-		}
+		static UClass* titleAttrCls = nullptr;
+		UClass* attrCls = GetCachedStaticClass(titleAttrCls, "Class TAGame.ProductAttribute_TitleID_TA");
+		const bool hasTitleAttr = attrCls && IsValidUObject(CallNativeGetAttribute(onlineProduct, attrCls), false);
 
 		GrantOnlineProduct(saveData, onlineProduct);
 		RefreshPlayerTitlesUI(saveData, onlineProduct);
 
+		const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count();
 		const std::string titleText = ResolveTitleDisplayText(titleId);
 		const std::string status = "Spawned title: " + titleText + " [" + titleId + "]";
 		SetStatus(status, false);
-		Console.Write("[RLM Items] " + status + " (pid=" + std::to_string(productId) + ", attr=" + std::string(hasTitleAttr ? "ok" : "missing") + ")");
+		Console.Write("[RLM Items] " + status + " (pid=" + std::to_string(productId) + ", attr=" + std::string(hasTitleAttr ? "ok" : "missing") + ", attrs=" + std::to_string(onlineProduct->Attributes.size()) + ", " + std::to_string(elapsedMs) + " ms)");
 	}
 
 	std::vector<std::string> SplitLowerTokens(const std::string& query)
@@ -1120,6 +1385,11 @@ void ItemsMod::Initialize()
 		g_pendingProductId = 0;
 		g_titleSpawnRequested = false;
 		g_pendingTitleId.clear();
+		g_cachedSaveData = nullptr;
+		g_cachedProductDb = nullptr;
+		g_cachedTitleConfig = nullptr;
+		g_cachedDrops = nullptr;
+		g_cachedPlayerTitles = nullptr;
 		g_statusText.clear();
 		g_statusIsError = false;
 	}
@@ -1142,6 +1412,11 @@ void ItemsMod::PrepareUnload()
 	g_pendingProductId = 0;
 	g_titleSpawnRequested = false;
 	g_pendingTitleId.clear();
+	g_cachedSaveData = nullptr;
+	g_cachedProductDb = nullptr;
+	g_cachedTitleConfig = nullptr;
+	g_cachedDrops = nullptr;
+	g_cachedPlayerTitles = nullptr;
 }
 
 bool ItemsMod::IsRestorePending()
