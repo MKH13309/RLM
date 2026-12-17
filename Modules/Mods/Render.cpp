@@ -3,6 +3,7 @@
 #include "../../ImGui/imgui.h"
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <string>
@@ -104,8 +105,11 @@ namespace
 	std::atomic<bool> g_restorePending{ false };
 
 	bool g_dirty = false;
-	int g_rescanCounter = 0;
-	int32_t g_lastWorldId = -1;
+	bool g_needsSceneScan = false;
+	AWorldInfo* g_cachedWorld = nullptr;
+	int32_t g_lastWorldId = -2;
+	bool g_hasDelayedRescan = false;
+	std::chrono::steady_clock::time_point g_delayedRescanAt{};
 	bool g_loggedMenuScan = false;
 	bool g_loggedGameScan = false;
 
@@ -137,6 +141,23 @@ namespace
 			&& std::fabs(a.exposure - b.exposure) < 0.001f
 			&& std::fabs(a.desaturation - b.desaturation) < 0.001f
 			&& std::fabs(a.bloomScale - b.bloomScale) < 0.001f;
+	}
+
+	bool RequiresSceneScanChange(const RenderSettingsState& prev, const RenderSettingsState& next)
+	{
+		return prev.enabled != next.enabled
+			|| prev.hideBackground != next.hideBackground
+			|| prev.hideFogAndSky != next.hideFogAndSky
+			|| prev.hideCrowd != next.hideCrowd
+			|| prev.hideParticles != next.hideParticles
+			|| prev.hideDecalsAndFlares != next.hideDecalsAndFlares
+			|| prev.disableLights != next.disableLights
+			|| prev.disablePostProcess != next.disablePostProcess;
+	}
+
+	bool FastPointerUsable(const UObject* obj)
+	{
+		return obj != nullptr && (obj->ObjectFlags & RF_PendingKill) == 0 && obj->Class != nullptr;
 	}
 
 	std::string ToLowerAscii(const std::string& s)
@@ -329,13 +350,19 @@ namespace
 			|| !g_savedVideoSettings.empty();
 	}
 
+	bool WritePrimitiveHiddenRender(UPrimitiveComponent* prim, bool hide);
+	void WriteActorHiddenRender(AActor* actor, bool hide);
+	void WriteLightEnabledRender(ULightComponent* light, bool enabled);
+	void WriteHeightFogEnabledRender(UHeightFogComponent* hf, bool enabled);
+	void WriteExpFogEnabledRender(UExponentialHeightFogComponent* ehf, bool enabled);
+
 	void RestoreAllLocked()
 	{
 		for (auto& kv : g_savedPrims)
 		{
 			if (IsValidUObject(kv.second.ptr, true))
 			{
-				kv.second.ptr->SetHidden(kv.second.origHidden);
+				WritePrimitiveHiddenRender(kv.second.ptr, kv.second.origHidden);
 			}
 		}
 		g_savedPrims.clear();
@@ -344,7 +371,7 @@ namespace
 		{
 			if (IsValidUObject(kv.second.ptr, true))
 			{
-				kv.second.ptr->SetHidden(kv.second.origHidden);
+				WriteActorHiddenRender(kv.second.ptr, kv.second.origHidden);
 			}
 		}
 		g_savedActors.clear();
@@ -353,7 +380,7 @@ namespace
 		{
 			if (IsValidUObject(kv.second.ptr, true))
 			{
-				kv.second.ptr->SetEnabled(kv.second.origEnabled);
+				WriteHeightFogEnabledRender(kv.second.ptr, kv.second.origEnabled);
 			}
 		}
 		g_savedHeightFogs.clear();
@@ -362,7 +389,7 @@ namespace
 		{
 			if (IsValidUObject(kv.second.ptr, true))
 			{
-				kv.second.ptr->SetEnabled(kv.second.origEnabled);
+				WriteExpFogEnabledRender(kv.second.ptr, kv.second.origEnabled);
 			}
 		}
 		g_savedExpFogs.clear();
@@ -371,7 +398,7 @@ namespace
 		{
 			if (IsValidUObject(kv.second.ptr, true))
 			{
-				kv.second.ptr->SetEnabled(kv.second.origEnabled);
+				WriteLightEnabledRender(kv.second.ptr, kv.second.origEnabled);
 			}
 		}
 		g_savedLights.clear();
@@ -471,9 +498,16 @@ namespace
 		}
 	}
 
-	bool IsGameplayOwner(AActor* owner)
+	bool TryCastFastCheck(UObject* obj)
 	{
-		if (!IsValidUObject(owner, false))
+		return obj != nullptr
+			&& obj->Class != nullptr
+			&& (obj->ObjectFlags & (RF_PendingKill | RF_ClassDefaultObject)) == 0;
+	}
+
+	bool IsGameplayOwnerFast(AActor* owner)
+	{
+		if (!FastPointerUsable(owner))
 		{
 			return false;
 		}
@@ -487,7 +521,7 @@ namespace
 	std::string BuildComponentLabelLower(UPrimitiveComponent* prim)
 	{
 		std::string combined = prim->GetName();
-		if (IsValidUObject(prim->Owner, false))
+		if (FastPointerUsable(prim->Owner))
 		{
 			combined += ' ';
 			combined += prim->Owner->GetName();
@@ -495,7 +529,7 @@ namespace
 		if (prim->IsA<UStaticMeshComponent>())
 		{
 			UStaticMeshComponent* sm = static_cast<UStaticMeshComponent*>(prim);
-			if (IsValidUObject(sm->StaticMesh, false))
+			if (FastPointerUsable(sm->StaticMesh))
 			{
 				combined += ' ';
 				combined += sm->StaticMesh->GetName();
@@ -522,7 +556,7 @@ namespace
 
 	bool IsBackgroundPrimitive(UPrimitiveComponent* prim, const std::string& lowerLabel, bool isMenuLevel)
 	{
-		if (IsGameplayOwner(prim->Owner))
+		if (IsGameplayOwnerFast(prim->Owner))
 		{
 			return false;
 		}
@@ -532,12 +566,12 @@ namespace
 			return true;
 		}
 
-		if (IsValidUObject(prim->Owner, false) && (prim->Owner->IsA<ACrowdActor_TA>() || prim->Owner->IsA<ACrowdManager_TA>()))
+		if (FastPointerUsable(prim->Owner) && (prim->Owner->IsA<ACrowdActor_TA>() || prim->Owner->IsA<ACrowdManager_TA>()))
 		{
 			return true;
 		}
 
-		if (!prim->IsA<UStaticMeshComponent>() && (!IsValidUObject(prim->Owner, false) || !prim->Owner->IsA<ASkeletalMeshActor>()))
+		if (!prim->IsA<UStaticMeshComponent>() && (!FastPointerUsable(prim->Owner) || !prim->Owner->IsA<ASkeletalMeshActor>()))
 		{
 			return false;
 		}
@@ -593,7 +627,205 @@ namespace
 		return (!prim->CollideActors && !prim->BlockRigidBody && !prim->BlockActors);
 	}
 
-	void SetPrimitiveHiddenTrackedLocked(UPrimitiveComponent* prim, bool hide)
+	struct RenderUFunctions
+	{
+		UFunction* primSetHidden = nullptr;
+		UFunction* actorSetHidden = nullptr;
+		UFunction* compForceUpdate = nullptr;
+		UFunction* lightSetEnabled = nullptr;
+		UFunction* heightFogSetEnabled = nullptr;
+		UFunction* expFogSetEnabled = nullptr;
+		UFunction* getCurrentWorldInfo = nullptr;
+		UFunction* actorForceUpdateComps = nullptr;
+	};
+
+	RenderUFunctions g_ufn{};
+
+	UFunction* ResolveUFunc(const char* name)
+	{
+		UFunction* fn = Instances.FindStaticFunction(name);
+		if (!fn)
+		{
+			fn = UFunction::FindFunction(name);
+		}
+		return fn;
+	}
+
+	void EnsureRenderUFunctions()
+	{
+		if (!g_ufn.primSetHidden)
+		{
+			g_ufn.primSetHidden = ResolveUFunc("Function Engine.PrimitiveComponent.SetHidden");
+		}
+		if (!g_ufn.actorSetHidden)
+		{
+			g_ufn.actorSetHidden = ResolveUFunc("Function Engine.Actor.SetHidden");
+		}
+		if (!g_ufn.compForceUpdate)
+		{
+			g_ufn.compForceUpdate = ResolveUFunc("Function Engine.ActorComponent.ForceUpdate");
+		}
+		if (!g_ufn.lightSetEnabled)
+		{
+			g_ufn.lightSetEnabled = ResolveUFunc("Function Engine.LightComponent.SetEnabled");
+		}
+		if (!g_ufn.heightFogSetEnabled)
+		{
+			g_ufn.heightFogSetEnabled = ResolveUFunc("Function Engine.HeightFogComponent.SetEnabled");
+		}
+		if (!g_ufn.expFogSetEnabled)
+		{
+			g_ufn.expFogSetEnabled = ResolveUFunc("Function Engine.ExponentialHeightFogComponent.SetEnabled");
+		}
+		if (!g_ufn.getCurrentWorldInfo)
+		{
+			g_ufn.getCurrentWorldInfo = ResolveUFunc("Function Engine.Engine.GetCurrentWorldInfo");
+		}
+		if (!g_ufn.actorForceUpdateComps)
+		{
+			g_ufn.actorForceUpdateComps = ResolveUFunc("Function Engine.Actor.ForceUpdateComponents");
+		}
+	}
+
+	template <typename TParams>
+	bool CallNativeUFunc(UObject* target, UFunction* fn, TParams& params)
+	{
+		if (!target || !fn)
+		{
+			return false;
+		}
+		const uint64_t savedFlags = fn->FunctionFlags;
+		fn->FunctionFlags |= 0x400ULL;
+		target->ProcessEvent(fn, &params, nullptr);
+		fn->FunctionFlags = savedFlags;
+		return true;
+	}
+
+	AWorldInfo* ResolveActiveWorldFast(bool allowFallbackScan)
+	{
+		if (g_ufn.getCurrentWorldInfo && UEngine::StaticClass())
+		{
+			UEngine_execGetCurrentWorldInfo_Params params{};
+			if (CallNativeUFunc(UEngine::StaticClass(), g_ufn.getCurrentWorldInfo, params))
+			{
+				if (FastPointerUsable(params.ReturnValue) && params.ReturnValue->IsA<AWorldInfo>())
+				{
+					return params.ReturnValue;
+				}
+			}
+		}
+		APlayerController* pc = Instances.IAPlayerController();
+		if (FastPointerUsable(pc) && FastPointerUsable(pc->WorldInfo) && pc->WorldInfo->IsA<AWorldInfo>())
+		{
+			return pc->WorldInfo;
+		}
+		UEngine* eng = UEngine::GetEngine();
+		if (FastPointerUsable(eng) && eng->GamePlayers.size() > 0)
+		{
+			ULocalPlayer* lp = eng->GamePlayers.at(0);
+			if (FastPointerUsable(lp) && FastPointerUsable(lp->Actor) && FastPointerUsable(lp->Actor->WorldInfo) && lp->Actor->WorldInfo->IsA<AWorldInfo>())
+			{
+				return lp->Actor->WorldInfo;
+			}
+		}
+		if (allowFallbackScan)
+		{
+			TArray<UObject*>* objects = UObject::GObjObjects();
+			if (objects)
+			{
+				const int32_t count = objects->size();
+				for (int32_t i = count - 1; i >= 0; --i)
+				{
+					UObject* obj = objects->at(i);
+					if (TryCastFastCheck(obj) && obj->IsA<AWorldInfo>())
+					{
+						return static_cast<AWorldInfo*>(obj);
+					}
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	bool WritePrimitiveHiddenRender(UPrimitiveComponent* prim, bool hide)
+	{
+		const bool before = (prim->HiddenGame != 0);
+		UPrimitiveComponent_execSetHidden_Params params{};
+		params.NewHidden = hide ? 1 : 0;
+		CallNativeUFunc(prim, g_ufn.primSetHidden, params);
+		const bool setHiddenWorked = ((prim->HiddenGame != 0) == hide);
+		if (!setHiddenWorked)
+		{
+			prim->HiddenGame = hide ? 1 : 0;
+			prim->bNeedsReattach = 1;
+			UActorComponent_execForceUpdate_Params fuParams{};
+			fuParams.bTransformOnly = 0;
+			CallNativeUFunc(prim, g_ufn.compForceUpdate, fuParams);
+		}
+		return (before != hide) && setHiddenWorked;
+	}
+
+	void WriteActorHiddenRender(AActor* actor, bool hide)
+	{
+		AActor_execSetHidden_Params params{};
+		params.bNewHidden = hide ? 1 : 0;
+		CallNativeUFunc(actor, g_ufn.actorSetHidden, params);
+		if ((actor->bHidden != 0) != hide)
+		{
+			actor->bHidden = hide ? 1 : 0;
+			AActor_execForceUpdateComponents_Params fuParams{};
+			fuParams.bCollisionUpdate = 0;
+			fuParams.bTransformOnly = 0;
+			CallNativeUFunc(actor, g_ufn.actorForceUpdateComps, fuParams);
+		}
+	}
+
+	void WriteLightEnabledRender(ULightComponent* light, bool enabled)
+	{
+		ULightComponent_execSetEnabled_Params params{};
+		params.bSetEnabled = enabled ? 1 : 0;
+		CallNativeUFunc(light, g_ufn.lightSetEnabled, params);
+		if ((light->bEnabled != 0) != enabled)
+		{
+			light->bEnabled = enabled ? 1 : 0;
+			light->bNeedsReattach = 1;
+			UActorComponent_execForceUpdate_Params fuParams{};
+			fuParams.bTransformOnly = 0;
+			CallNativeUFunc(light, g_ufn.compForceUpdate, fuParams);
+		}
+	}
+
+	void WriteHeightFogEnabledRender(UHeightFogComponent* hf, bool enabled)
+	{
+		UHeightFogComponent_execSetEnabled_Params params{};
+		params.bSetEnabled = enabled ? 1 : 0;
+		CallNativeUFunc(hf, g_ufn.heightFogSetEnabled, params);
+		if ((hf->bEnabled != 0) != enabled)
+		{
+			hf->bEnabled = enabled ? 1 : 0;
+			hf->bNeedsReattach = 1;
+			UActorComponent_execForceUpdate_Params fuParams{};
+			fuParams.bTransformOnly = 0;
+			CallNativeUFunc(hf, g_ufn.compForceUpdate, fuParams);
+		}
+	}
+
+	void WriteExpFogEnabledRender(UExponentialHeightFogComponent* ehf, bool enabled)
+	{
+		UExponentialHeightFogComponent_execSetEnabled_Params params{};
+		params.bSetEnabled = enabled ? 1 : 0;
+		CallNativeUFunc(ehf, g_ufn.expFogSetEnabled, params);
+		if ((ehf->bEnabled != 0) != enabled)
+		{
+			ehf->bEnabled = enabled ? 1 : 0;
+			ehf->bNeedsReattach = 1;
+			UActorComponent_execForceUpdate_Params fuParams{};
+			fuParams.bTransformOnly = 0;
+			CallNativeUFunc(ehf, g_ufn.compForceUpdate, fuParams);
+		}
+	}
+
+	bool SetPrimitiveHiddenTrackedLocked(UPrimitiveComponent* prim, bool hide)
 	{
 		const int32_t id = prim->ObjectInternalInteger;
 		auto it = g_savedPrims.find(id);
@@ -603,16 +835,14 @@ namespace
 			{
 				g_savedPrims.emplace(id, SavedPrimitiveState{ prim, (prim->HiddenGame != 0) });
 			}
-			if (prim->HiddenGame == 0)
-			{
-				prim->SetHidden(true);
-			}
+			return WritePrimitiveHiddenRender(prim, true);
 		}
 		else if (it != g_savedPrims.end())
 		{
-			prim->SetHidden(it->second.origHidden);
+			WritePrimitiveHiddenRender(prim, it->second.origHidden);
 			g_savedPrims.erase(it);
 		}
+		return false;
 	}
 
 	void SetActorHiddenTrackedLocked(AActor* actor, bool hide)
@@ -627,49 +857,21 @@ namespace
 			}
 			if (actor->bHidden == 0)
 			{
-				actor->SetHidden(true);
+				WriteActorHiddenRender(actor, true);
 			}
 		}
 		else if (it != g_savedActors.end())
 		{
-			actor->SetHidden(it->second.origHidden);
+			WriteActorHiddenRender(actor, it->second.origHidden);
 			g_savedActors.erase(it);
 		}
 	}
 
-	void ApplySceneLocked(const RenderSettingsState& cfg, bool doFullScan)
+	void ApplyFastGlobalsLocked(AWorldInfo* activeWorld, const RenderSettingsState& cfg, bool applyAllCached)
 	{
-		TArray<UObject*>* objects = UObject::GObjObjects();
-		if (!objects)
+		if (FastPointerUsable(activeWorld))
 		{
-			return;
-		}
-
-		AWorldInfo* activeWorld = nullptr;
-		const int32_t count = objects->size();
-
-		for (int32_t i = count - 1; i >= 0; --i)
-		{
-			if (AWorldInfo* wi = TryCastObject<AWorldInfo>(objects->at(i)))
-			{
-				activeWorld = wi;
-				break;
-			}
-		}
-
-		const int32_t curWorldId = activeWorld ? activeWorld->ObjectInternalInteger : -1;
-		const bool worldChanged = (curWorldId != g_lastWorldId);
-		if (worldChanged)
-		{
-			g_lastWorldId = curWorldId;
-			PruneInvalidTrackedLocked();
-			doFullScan = true;
-		}
-
-		const bool isMenuLevel = activeWorld ? (activeWorld->bIsMenuLevel != 0) : false;
-
-		if (activeWorld)
-		{
+			const int32_t curWorldId = activeWorld->ObjectInternalInteger;
 			auto it = g_savedWorlds.find(curWorldId);
 			if (it == g_savedWorlds.end())
 			{
@@ -683,41 +885,218 @@ namespace
 			ApplyPostProcessOverrides(activeWorld->DefaultPostProcessSettings, it->second.origPP, cfg);
 		}
 
-		if (!doFullScan)
+		for (auto& kv : g_savedLocalPlayers)
 		{
-			for (auto& kv : g_savedLocalPlayers)
+			if (FastPointerUsable(kv.second.ptr))
 			{
-				if (IsValidUObject(kv.second.ptr, true))
+				ApplyPostProcessOverrides(kv.second.ptr->CurrentPPInfo.LastSettings, kv.second.origCurrentPP, cfg);
+				ApplyPostProcessOverrides(kv.second.ptr->LevelPPInfo.LastSettings, kv.second.origLevelPP, cfg);
+			}
+		}
+
+		for (auto& kv : g_savedViewports)
+		{
+			if (FastPointerUsable(kv.second.ptr))
+			{
+				kv.second.ptr->bDisableWorldRendering = cfg.disableWorldRender ? 1 : (kv.second.origDisableWorldRender ? 1 : 0);
+			}
+		}
+
+		if (applyAllCached)
+		{
+			for (auto& kv : g_savedVolumes)
+			{
+				if (FastPointerUsable(kv.second.ptr))
 				{
-					ApplyPostProcessOverrides(kv.second.ptr->CurrentPPInfo.LastSettings, kv.second.origCurrentPP, cfg);
-					ApplyPostProcessOverrides(kv.second.ptr->LevelPPInfo.LastSettings, kv.second.origLevelPP, cfg);
+					kv.second.ptr->bEnabled = cfg.disablePostProcess ? 0 : (kv.second.origEnabled ? 1 : 0);
+					ApplyPostProcessOverrides(kv.second.ptr->Settings, kv.second.origPP, cfg);
 				}
 			}
-			for (auto& kv : g_savedViewports)
-			{
-				if (IsValidUObject(kv.second.ptr, true))
-				{
-					kv.second.ptr->bDisableWorldRendering = cfg.disableWorldRender ? 1 : (kv.second.origDisableWorldRender ? 1 : 0);
-				}
-			}
+		}
+	}
+
+	void ApplySceneScanLocked(AWorldInfo* activeWorld, const RenderSettingsState& cfg)
+	{
+		TArray<UObject*>* objects = UObject::GObjObjects();
+		if (!objects)
+		{
 			return;
 		}
 
+		const bool isMenuLevel = activeWorld ? (activeWorld->bIsMenuLevel != 0) : false;
+		const bool needLabelCheck = (cfg.hideBackground || cfg.hideFogAndSky || cfg.hideCrowd);
+		const int32_t count = objects->size();
 		int hiddenBgCount = 0;
+		int nativeHideOk = 0;
+		int fallbackHideUsed = 0;
+		uint64_t show0 = 0;
+		uint64_t show1 = 0;
+
 		for (int32_t i = count - 1; i >= 0; --i)
 		{
 			UObject* obj = objects->at(i);
-			if (!IsValidUObject(obj, false))
-			{
-				continue;
-			}
-			if (obj->GetName().rfind("Default__", 0) == 0)
+			if (!TryCastFastCheck(obj))
 			{
 				continue;
 			}
 
-			if (UGameViewportClient* gvc = TryCastObject<UGameViewportClient>(obj))
+			if (obj->IsA<UActorComponent>())
 			{
+				if (obj->IsA<UPrimitiveComponent>())
+				{
+					UPrimitiveComponent* prim = static_cast<UPrimitiveComponent*>(obj);
+					if (!prim->bAttached || IsGameplayOwnerFast(prim->Owner))
+					{
+						continue;
+					}
+
+					bool shouldHide = false;
+					if (prim->IsA<UParticleSystemComponent>())
+					{
+						shouldHide = cfg.hideParticles;
+					}
+					else if (prim->IsA<UDecalComponent>() || prim->IsA<ULensFlareComponent>())
+					{
+						shouldHide = cfg.hideDecalsAndFlares;
+					}
+					else if (prim->IsA<UFogVolumeDensityComponent>())
+					{
+						shouldHide = cfg.hideFogAndSky;
+					}
+					else if (needLabelCheck)
+					{
+						const std::string lowerLabel = BuildComponentLabelLower(prim);
+						if (cfg.hideFogAndSky && IsSkyLabel(lowerLabel))
+						{
+							shouldHide = true;
+						}
+						if (!shouldHide && cfg.hideCrowd && IsCrowdLabel(lowerLabel))
+						{
+							shouldHide = true;
+						}
+						if (!shouldHide && cfg.hideBackground && IsBackgroundPrimitive(prim, lowerLabel, isMenuLevel))
+						{
+							shouldHide = true;
+							++hiddenBgCount;
+						}
+					}
+
+					const bool wasHidden = (prim->HiddenGame != 0);
+					const bool nativeOk = SetPrimitiveHiddenTrackedLocked(prim, shouldHide);
+					if (shouldHide && !wasHidden)
+					{
+						if (nativeOk)
+						{
+							++nativeHideOk;
+						}
+						else
+						{
+							++fallbackHideUsed;
+						}
+					}
+				}
+				else if (obj->IsA<ULightComponent>())
+				{
+					ULightComponent* light = static_cast<ULightComponent*>(obj);
+					if (IsGameplayOwnerFast(light->Owner))
+					{
+						continue;
+					}
+					const int32_t id = light->ObjectInternalInteger;
+					auto it = g_savedLights.find(id);
+					if (cfg.disableLights)
+					{
+						if (it == g_savedLights.end())
+						{
+							g_savedLights.emplace(id, SavedLightState{ light, (light->bEnabled != 0) });
+						}
+						if (light->bEnabled != 0)
+						{
+							WriteLightEnabledRender(light, false);
+						}
+					}
+					else if (it != g_savedLights.end())
+					{
+						WriteLightEnabledRender(light, it->second.origEnabled);
+						g_savedLights.erase(it);
+					}
+				}
+				else if (obj->IsA<UHeightFogComponent>())
+				{
+					UHeightFogComponent* hf = static_cast<UHeightFogComponent*>(obj);
+					const int32_t id = hf->ObjectInternalInteger;
+					auto it = g_savedHeightFogs.find(id);
+					if (cfg.hideFogAndSky)
+					{
+						if (it == g_savedHeightFogs.end())
+						{
+							g_savedHeightFogs.emplace(id, SavedHeightFogState{ hf, (hf->bEnabled != 0) });
+						}
+						if (hf->bEnabled != 0)
+						{
+							WriteHeightFogEnabledRender(hf, false);
+						}
+					}
+					else if (it != g_savedHeightFogs.end())
+					{
+						WriteHeightFogEnabledRender(hf, it->second.origEnabled);
+						g_savedHeightFogs.erase(it);
+					}
+				}
+				else if (obj->IsA<UExponentialHeightFogComponent>())
+				{
+					UExponentialHeightFogComponent* ehf = static_cast<UExponentialHeightFogComponent*>(obj);
+					const int32_t id = ehf->ObjectInternalInteger;
+					auto it = g_savedExpFogs.find(id);
+					if (cfg.hideFogAndSky)
+					{
+						if (it == g_savedExpFogs.end())
+						{
+							g_savedExpFogs.emplace(id, SavedExpFogState{ ehf, (ehf->bEnabled != 0) });
+						}
+						if (ehf->bEnabled != 0)
+						{
+							WriteExpFogEnabledRender(ehf, false);
+						}
+					}
+					else if (it != g_savedExpFogs.end())
+					{
+						WriteExpFogEnabledRender(ehf, it->second.origEnabled);
+						g_savedExpFogs.erase(it);
+					}
+				}
+				continue;
+			}
+
+			if (obj->IsA<AActor>())
+			{
+				if (obj->IsA<APostProcessVolume>())
+				{
+					APostProcessVolume* ppv = static_cast<APostProcessVolume*>(obj);
+					const int32_t id = ppv->ObjectInternalInteger;
+					auto it = g_savedVolumes.find(id);
+					if (it == g_savedVolumes.end())
+					{
+						SavedVolumeState sv;
+						sv.ptr = ppv;
+						sv.origEnabled = (ppv->bEnabled != 0);
+						sv.origPP = CapturePostProcess(ppv->Settings);
+						it = g_savedVolumes.emplace(id, sv).first;
+					}
+					ppv->bEnabled = cfg.disablePostProcess ? 0 : (it->second.origEnabled ? 1 : 0);
+					ApplyPostProcessOverrides(ppv->Settings, it->second.origPP, cfg);
+				}
+				else if (obj->IsA<ACrowdActor_TA>() || obj->IsA<ACrowdManager_TA>())
+				{
+					AActor* actor = static_cast<AActor*>(obj);
+					SetActorHiddenTrackedLocked(actor, cfg.hideCrowd || cfg.hideBackground);
+				}
+				continue;
+			}
+
+			if (obj->IsA<UGameViewportClient>())
+			{
+				UGameViewportClient* gvc = static_cast<UGameViewportClient*>(obj);
 				const int32_t id = gvc->ObjectInternalInteger;
 				auto it = g_savedViewports.find(id);
 				if (it == g_savedViewports.end())
@@ -725,11 +1104,12 @@ namespace
 					it = g_savedViewports.emplace(id, SavedViewportState{ gvc, (gvc->bDisableWorldRendering != 0) }).first;
 				}
 				gvc->bDisableWorldRendering = cfg.disableWorldRender ? 1 : (it->second.origDisableWorldRender ? 1 : 0);
-				continue;
+				show0 = gvc->ShowFlags.flags0;
+				show1 = gvc->ShowFlags.flags1;
 			}
-
-			if (ULocalPlayer* lp = TryCastObject<ULocalPlayer>(obj))
+			else if (obj->IsA<ULocalPlayer>())
 			{
+				ULocalPlayer* lp = static_cast<ULocalPlayer*>(obj);
 				const int32_t id = lp->ObjectInternalInteger;
 				auto it = g_savedLocalPlayers.find(id);
 				if (it == g_savedLocalPlayers.end())
@@ -742,28 +1122,10 @@ namespace
 				}
 				ApplyPostProcessOverrides(lp->CurrentPPInfo.LastSettings, it->second.origCurrentPP, cfg);
 				ApplyPostProcessOverrides(lp->LevelPPInfo.LastSettings, it->second.origLevelPP, cfg);
-				continue;
 			}
-
-			if (APostProcessVolume* ppv = TryCastObject<APostProcessVolume>(obj))
+			else if (obj->IsA<UVideoSettingsSave_TA>())
 			{
-				const int32_t id = ppv->ObjectInternalInteger;
-				auto it = g_savedVolumes.find(id);
-				if (it == g_savedVolumes.end())
-				{
-					SavedVolumeState sv;
-					sv.ptr = ppv;
-					sv.origEnabled = (ppv->bEnabled != 0);
-					sv.origPP = CapturePostProcess(ppv->Settings);
-					it = g_savedVolumes.emplace(id, sv).first;
-				}
-				ppv->bEnabled = cfg.disablePostProcess ? 0 : (it->second.origEnabled ? 1 : 0);
-				ApplyPostProcessOverrides(ppv->Settings, it->second.origPP, cfg);
-				continue;
-			}
-
-			if (UVideoSettingsSave_TA* vs = TryCastObject<UVideoSettingsSave_TA>(obj))
-			{
+				UVideoSettingsSave_TA* vs = static_cast<UVideoSettingsSave_TA*>(obj);
 				const int32_t id = vs->ObjectInternalInteger;
 				auto it = g_savedVideoSettings.find(id);
 				if (it == g_savedVideoSettings.end())
@@ -778,147 +1140,30 @@ namespace
 				vs->bShowWeatherFX = cfg.hideParticles ? 0 : (it->second.origWeather ? 1 : 0);
 				vs->bShowLightShafts = cfg.hideDecalsAndFlares ? 0 : (it->second.origLightShafts ? 1 : 0);
 				vs->bShowLensFlares = cfg.hideDecalsAndFlares ? 0 : (it->second.origLensFlares ? 1 : 0);
-				continue;
-			}
-
-			if (UHeightFogComponent* hf = TryCastObject<UHeightFogComponent>(obj))
-			{
-				const int32_t id = hf->ObjectInternalInteger;
-				auto it = g_savedHeightFogs.find(id);
-				if (cfg.hideFogAndSky)
-				{
-					if (it == g_savedHeightFogs.end())
-					{
-						g_savedHeightFogs.emplace(id, SavedHeightFogState{ hf, (hf->bEnabled != 0) });
-					}
-					if (hf->bEnabled != 0)
-					{
-						hf->SetEnabled(false);
-					}
-				}
-				else if (it != g_savedHeightFogs.end())
-				{
-					hf->SetEnabled(it->second.origEnabled);
-					g_savedHeightFogs.erase(it);
-				}
-				continue;
-			}
-
-			if (UExponentialHeightFogComponent* ehf = TryCastObject<UExponentialHeightFogComponent>(obj))
-			{
-				const int32_t id = ehf->ObjectInternalInteger;
-				auto it = g_savedExpFogs.find(id);
-				if (cfg.hideFogAndSky)
-				{
-					if (it == g_savedExpFogs.end())
-					{
-						g_savedExpFogs.emplace(id, SavedExpFogState{ ehf, (ehf->bEnabled != 0) });
-					}
-					if (ehf->bEnabled != 0)
-					{
-						ehf->SetEnabled(false);
-					}
-				}
-				else if (it != g_savedExpFogs.end())
-				{
-					ehf->SetEnabled(it->second.origEnabled);
-					g_savedExpFogs.erase(it);
-				}
-				continue;
-			}
-
-			if (ULightComponent* light = TryCastObject<ULightComponent>(obj))
-			{
-				if (IsGameplayOwner(light->Owner))
-				{
-					continue;
-				}
-				const int32_t id = light->ObjectInternalInteger;
-				auto it = g_savedLights.find(id);
-				if (cfg.disableLights)
-				{
-					if (it == g_savedLights.end())
-					{
-						g_savedLights.emplace(id, SavedLightState{ light, (light->bEnabled != 0) });
-					}
-					if (light->bEnabled != 0)
-					{
-						light->SetEnabled(false);
-					}
-				}
-				else if (it != g_savedLights.end())
-				{
-					light->SetEnabled(it->second.origEnabled);
-					g_savedLights.erase(it);
-				}
-				continue;
-			}
-
-			if (obj->IsA<ACrowdActor_TA>() || obj->IsA<ACrowdManager_TA>())
-			{
-				if (AActor* actor = TryCastObject<AActor>(obj))
-				{
-					SetActorHiddenTrackedLocked(actor, cfg.hideCrowd || cfg.hideBackground);
-				}
-				continue;
-			}
-
-			if (UPrimitiveComponent* prim = TryCastObject<UPrimitiveComponent>(obj))
-			{
-				if (!prim->bAttached)
-				{
-					continue;
-				}
-				if (IsGameplayOwner(prim->Owner))
-				{
-					continue;
-				}
-
-				bool shouldHide = false;
-
-				if (prim->IsA<UParticleSystemComponent>())
-				{
-					shouldHide = cfg.hideParticles;
-				}
-				else if (prim->IsA<UDecalComponent>() || prim->IsA<ULensFlareComponent>())
-				{
-					shouldHide = cfg.hideDecalsAndFlares;
-				}
-				else if (prim->IsA<UFogVolumeDensityComponent>())
-				{
-					shouldHide = cfg.hideFogAndSky;
-				}
-				else
-				{
-					const std::string lowerLabel = BuildComponentLabelLower(prim);
-					if (cfg.hideFogAndSky && IsSkyLabel(lowerLabel))
-					{
-						shouldHide = true;
-					}
-					if (!shouldHide && cfg.hideCrowd && IsCrowdLabel(lowerLabel))
-					{
-						shouldHide = true;
-					}
-					if (!shouldHide && cfg.hideBackground && IsBackgroundPrimitive(prim, lowerLabel, isMenuLevel))
-					{
-						shouldHide = true;
-						++hiddenBgCount;
-					}
-				}
-
-				SetPrimitiveHiddenTrackedLocked(prim, shouldHide);
 			}
 		}
 
 		if (isMenuLevel && !g_loggedMenuScan && cfg.hideBackground)
 		{
 			g_loggedMenuScan = true;
-			Console.Write("[RLM Render] Menu background pass applied (hidden=" + std::to_string(hiddenBgCount) + ").");
+			Console.Write(
+				"[RLM Render] Menu pass (world=" + to_hex(reinterpret_cast<uintptr_t>(activeWorld)) +
+				" hidden=" + std::to_string(hiddenBgCount) +
+				" nativeOk=" + std::to_string(nativeHideOk) +
+				" fallback=" + std::to_string(fallbackHideUsed) +
+				" show0=" + to_hex(show0) +
+				" show1=" + to_hex(show1) + ").");
 		}
 		else if (!isMenuLevel && !g_loggedGameScan && cfg.hideBackground)
 		{
 			g_loggedGameScan = true;
-			Console.Write("[RLM Render] Game background pass applied (hidden=" + std::to_string(hiddenBgCount) + ").");
+			Console.Write(
+				"[RLM Render] Game pass (world=" + to_hex(reinterpret_cast<uintptr_t>(activeWorld)) +
+				" hidden=" + std::to_string(hiddenBgCount) +
+				" nativeOk=" + std::to_string(nativeHideOk) +
+				" fallback=" + std::to_string(fallbackHideUsed) +
+				" show0=" + to_hex(show0) +
+				" show1=" + to_hex(show1) + ").");
 		}
 	}
 
@@ -941,6 +1186,7 @@ namespace
 			g_resetRequested = false;
 			g_state = g_defaultState;
 			g_dirty = true;
+			g_needsSceneScan = true;
 		}
 
 		if (!g_state.enabled)
@@ -950,20 +1196,48 @@ namespace
 				RestoreAllLocked();
 			}
 			g_dirty = false;
-			g_rescanCounter = 0;
+			g_needsSceneScan = false;
+			g_hasDelayedRescan = false;
+			g_cachedWorld = nullptr;
+			g_lastWorldId = -2;
 			g_restorePending.store(false);
 			return;
 		}
 
-		bool doFullScan = g_dirty;
-		if (++g_rescanCounter >= 30)
+		const auto now = std::chrono::steady_clock::now();
+		AWorldInfo* activeWorld = ResolveActiveWorldFast(g_needsSceneScan || g_cachedWorld == nullptr);
+		if (activeWorld && activeWorld != g_cachedWorld && !IsValidUObject(activeWorld, true))
 		{
-			g_rescanCounter = 0;
-			doFullScan = true;
+			activeWorld = nullptr;
 		}
+		g_cachedWorld = activeWorld;
+
+		const int32_t curWorldId = (activeWorld && FastPointerUsable(activeWorld)) ? activeWorld->ObjectInternalInteger : -1;
+		const bool worldChanged = (curWorldId != g_lastWorldId);
+		if (worldChanged)
+		{
+			g_lastWorldId = curWorldId;
+			PruneInvalidTrackedLocked();
+			g_needsSceneScan = true;
+			g_hasDelayedRescan = true;
+			g_delayedRescanAt = now + std::chrono::milliseconds(1500);
+		}
+		else if (g_hasDelayedRescan && now >= g_delayedRescanAt)
+		{
+			g_hasDelayedRescan = false;
+			g_needsSceneScan = true;
+		}
+
+		const bool doScan = g_needsSceneScan;
+		const bool applyCachedAll = g_dirty;
+		g_needsSceneScan = false;
 		g_dirty = false;
 
-		ApplySceneLocked(g_state, doFullScan);
+		if (doScan)
+		{
+			ApplySceneScanLocked(activeWorld, g_state);
+		}
+		ApplyFastGlobalsLocked(activeWorld, g_state, applyCachedAll);
 	}
 }
 
@@ -976,8 +1250,10 @@ void RenderMod::Initialize()
 		g_state = g_defaultState;
 		g_resetRequested = false;
 		g_dirty = false;
-		g_rescanCounter = 0;
-		g_lastWorldId = -1;
+		g_needsSceneScan = false;
+		g_cachedWorld = nullptr;
+		g_lastWorldId = -2;
+		g_hasDelayedRescan = false;
 		g_loggedMenuScan = false;
 		g_loggedGameScan = false;
 		g_savedPrims.clear();
@@ -993,6 +1269,7 @@ void RenderMod::Initialize()
 	}
 
 	int hookedCount = 0;
+	EnsureRenderUFunctions();
 	if (Instances.FindStaticFunction("Function Engine.Interaction.Tick"))
 	{
 		Events.HookEventPre("Function Engine.Interaction.Tick", &OnInteractionTickPre);
@@ -1073,6 +1350,10 @@ void RenderMod::RenderTab()
 		{
 			if (changed && !StatesEqual(g_state, uiState))
 			{
+				if (RequiresSceneScanChange(g_state, uiState))
+				{
+					g_needsSceneScan = true;
+				}
 				g_state = uiState;
 				g_dirty = true;
 			}
