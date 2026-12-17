@@ -610,7 +610,16 @@ bool ItemsMod::IsRestorePending()
 void ItemsMod::RenderSection()
 {
 	const ImGuiStyle& style = ImGui::GetStyle();
-	const float cardH = 166.0f;
+	const float availH = ImGui::GetContentRegionAvail().y;
+	float cardH = availH * 0.50f;
+	if (cardH < 215.0f)
+	{
+		cardH = 215.0f;
+	}
+	if (cardH > 340.0f)
+	{
+		cardH = 340.0f;
+	}
 
 	if (GUIComponent::BeginCard("##loadout_spawner", "Item Spawner", 0.0f, cardH))
 	{
@@ -680,8 +689,10 @@ void ItemsMod::RenderSection()
 
 		const float footerReserve = ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
 		const float listAvailH = ImGui::GetContentRegionAvail().y - footerReserve;
-		const float listH = (listAvailH > 46.0f) ? listAvailH : 46.0f;
+		const float listH = (listAvailH > 110.0f) ? listAvailH : 110.0f;
 
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
 		if (ImGui::BeginChild("##item_matches", ImVec2(0.0f, listH), true))
 		{
 			if (!catalogReady)
@@ -711,6 +722,7 @@ void ItemsMod::RenderSection()
 			}
 		}
 		ImGui::EndChild();
+		ImGui::PopStyleVar(2);
 
 		if (!statusCopy.empty())
 		{

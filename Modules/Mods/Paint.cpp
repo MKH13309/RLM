@@ -429,6 +429,10 @@ void PaintMod::RenderTab()
 		changed |= ImGui::Checkbox("Enable", &uiState.enabled);
 		ImGui::Separator();
 		changed |= ImGui::Checkbox("Rainbow Primary", &uiState.rainbowPrimary);
+		if (ImGui::GetContentRegionAvail().x >= 260.0f)
+		{
+			ImGui::SameLine();
+		}
 		changed |= ImGui::Checkbox("Rainbow Accent", &uiState.rainbowAccent);
 		changed |= ImGui::Checkbox("All Cars", &uiState.allCars);
 		ImGui::Separator();
