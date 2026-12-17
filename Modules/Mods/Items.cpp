@@ -8,12 +8,20 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace
 {
+	enum class SpawnerMode
+	{
+		Items,
+		Titles
+	};
+
 	struct ProductEntry
 	{
 		int32_t id = 0;
@@ -23,32 +31,75 @@ namespace
 		std::string searchLower;
 	};
 
-	struct MatchRow
+	struct TitleEntry
+	{
+		std::string id;
+		std::string text;
+		std::string category;
+		std::string displayLabel;
+		std::string searchLower;
+	};
+
+	struct ItemMatchRow
 	{
 		int32_t id = 0;
 		std::string label;
 	};
 
+	struct TitleMatchRow
+	{
+		std::string id;
+		std::string label;
+	};
+
+	struct TArrayRawView
+	{
+		void* data = nullptr;
+		int32_t count = 0;
+		int32_t max = 0;
+	};
+
+	static_assert(sizeof(TArrayRawView) == sizeof(TArray<FOnlineProductAttribute>), "TArray layout mismatch");
+
 	constexpr size_t kMaxVisibleMatches = 120;
+	constexpr uint32_t kFuncNativeFlag = 0x400;
+	constexpr int32_t kDefaultPlayerTitleProductId = 3036;
 
 	std::mutex g_itemsMutex;
 	std::atomic<bool> g_unloading{ false };
 	std::atomic<uint64_t> g_spawnSeq{ 1 };
 
+	SpawnerMode g_activeMode = SpawnerMode::Items;
+
 	std::vector<ProductEntry> g_catalog;
 	uint64_t g_catalogVersion = 0;
 	bool g_catalogBuilt = false;
 
-	char g_searchInput[128] = "";
-	std::string g_lastQuery;
+	char g_itemSearchInput[128] = "";
+	std::string g_lastItemQuery;
 	uint64_t g_lastCatalogVersion = 0;
-	bool g_filterInitialized = false;
-	std::vector<MatchRow> g_filteredRows;
-	size_t g_totalMatches = 0;
-	int32_t g_selectedId = 32;
+	bool g_itemFilterInitialized = false;
+	std::vector<ItemMatchRow> g_filteredItems;
+	size_t g_totalItemMatches = 0;
+	int32_t g_selectedItemId = 32;
 
-	bool g_spawnRequested = false;
+	std::vector<TitleEntry> g_titleCatalog;
+	uint64_t g_titleCatalogVersion = 0;
+	bool g_titleCatalogBuilt = false;
+
+	char g_titleSearchInput[128] = "";
+	std::string g_lastTitleQuery;
+	uint64_t g_lastTitleCatalogVersion = 0;
+	bool g_titleFilterInitialized = false;
+	std::vector<TitleMatchRow> g_filteredTitles;
+	size_t g_totalTitleMatches = 0;
+	std::string g_selectedTitleId;
+
+	bool g_itemSpawnRequested = false;
 	int32_t g_pendingProductId = 0;
+	bool g_titleSpawnRequested = false;
+	std::string g_pendingTitleId;
+
 	std::string g_statusText;
 	bool g_statusIsError = false;
 
@@ -62,7 +113,7 @@ namespace
 		return out;
 	}
 
-	std::string SafeReadFString(const FString& s)
+	std::string SafeReadFStringUtf8(const FString& s)
 	{
 		if (s.empty())
 		{
@@ -73,7 +124,30 @@ namespace
 		{
 			return "";
 		}
-		return s.ToString();
+		const int needed = WideCharToMultiByte(CP_UTF8, 0, ptr, -1, nullptr, 0, nullptr, nullptr);
+		if (needed <= 1)
+		{
+			return "";
+		}
+		std::string out(static_cast<size_t>(needed - 1), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, ptr, -1, out.data(), needed, nullptr, nullptr);
+		return out;
+	}
+
+	std::wstring Utf8ToWide(const std::string& s)
+	{
+		if (s.empty())
+		{
+			return L"";
+		}
+		const int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+		if (needed <= 1)
+		{
+			return L"";
+		}
+		std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), needed);
+		return out;
 	}
 
 	bool ParsePositiveInt(const char* text, size_t len, int32_t& outVal)
@@ -205,21 +279,58 @@ namespace
 		return bestDb;
 	}
 
+	UTitleConfig_X* FindTitleConfig()
+	{
+		if (UGFxData_PlayerTitles_TA* ptData = FindActiveObject<UGFxData_PlayerTitles_TA>())
+		{
+			if (IsValidUObject(ptData->TitleConfig, false) && ptData->TitleConfig->Titles.size() > 0)
+			{
+				return ptData->TitleConfig;
+			}
+		}
+
+		TArray<UObject*>* objects = UObject::GObjObjects();
+		if (!objects)
+		{
+			return nullptr;
+		}
+
+		UTitleConfig_X* bestCfg = nullptr;
+		int32_t bestCount = 0;
+		const int32_t count = objects->size();
+		for (int32_t i = count - 1; i >= 0; --i)
+		{
+			UTitleConfig_X* cfg = TryCastActiveObject<UTitleConfig_X>(objects->at(i));
+			if (!cfg)
+			{
+				continue;
+			}
+			const int32_t titleCount = cfg->Titles.size();
+			if (titleCount > bestCount)
+			{
+				bestCount = titleCount;
+				bestCfg = cfg;
+			}
+		}
+
+		return bestCfg;
+	}
+
 	std::string ReadProductName(UProduct_TA* productDef, int32_t productId)
 	{
 		if (IsValidUObject(productDef, false))
 		{
-			std::string s = SafeReadFString(productDef->LongLabel);
+			std::string s = SafeReadFStringUtf8(productDef->LongLabel);
 			if (!s.empty())
 			{
 				return s;
 			}
-			s = SafeReadFString(productDef->AsciiLabel);
+			s = SafeReadFStringUtf8(productDef->AsciiLabel);
 			if (!s.empty())
 			{
 				return s;
 			}
-			s = SafeReadFString(productDef->Label);
+			s = SafeReadFStringUtf8(productDef->Label);
 			if (!s.empty())
 			{
 				return s;
@@ -239,7 +350,49 @@ namespace
 		{
 			return "";
 		}
-		return SafeReadFString(slot->Label);
+		return SafeReadFStringUtf8(slot->Label);
+	}
+
+	std::string FormatTitleId(const FName& id)
+	{
+		if (!id.IsValid())
+		{
+			return "";
+		}
+		std::string name = id.ToString();
+		if (name.empty() || name == "None" || name == "null")
+		{
+			return "";
+		}
+		if (id.GetInstance() > 0)
+		{
+			name += "_" + std::to_string(id.GetInstance() - 1);
+		}
+		return name;
+	}
+
+	FName FindNameExactOrInsensitive(const wchar_t* target)
+	{
+		FName exact(target);
+		if (exact.IsValid())
+		{
+			return exact;
+		}
+		TArray<FNameEntry*>* names = FName::Names();
+		if (!names)
+		{
+			return exact;
+		}
+		const int32_t count = names->size();
+		for (int32_t i = 0; i < count; ++i)
+		{
+			FNameEntry* entry = names->at(i);
+			if (entry && _wcsicmp(entry->Name, target) == 0)
+			{
+				return FName(i);
+			}
+		}
+		return exact;
 	}
 
 	void TryBuildCatalog()
@@ -310,6 +463,82 @@ namespace
 		Console.Write("[RLM Items] Indexed " + std::to_string(indexedCount) + " products.");
 	}
 
+	void TryBuildTitleCatalog()
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			if (g_titleCatalogBuilt)
+			{
+				return;
+			}
+		}
+
+		UTitleConfig_X* cfg = FindTitleConfig();
+		if (!IsValidUObject(cfg, false) || cfg->Titles.size() <= 0)
+		{
+			return;
+		}
+
+		const int32_t count = cfg->Titles.size();
+		std::vector<TitleEntry> built;
+		built.reserve(static_cast<size_t>(count));
+		std::unordered_set<std::string> seenIds;
+		seenIds.reserve(static_cast<size_t>(count));
+
+		for (int32_t i = 0; i < count; ++i)
+		{
+			const FPlayerTitleData& td = cfg->Titles.at(i);
+			const std::string titleId = FormatTitleId(td.Id);
+			if (titleId.empty() || !seenIds.insert(titleId).second)
+			{
+				continue;
+			}
+
+			const std::string text = SafeReadFStringUtf8(td.Text);
+			if (text.empty() || text == "null")
+			{
+				continue;
+			}
+
+			std::string category;
+			if (td.Category.IsValid())
+			{
+				category = td.Category.ToString();
+				if (category == "None" || category == "null")
+				{
+					category.clear();
+				}
+			}
+
+			TitleEntry entry;
+			entry.id = titleId;
+			entry.text = text;
+			entry.category = category;
+			entry.displayLabel = entry.text + "  [" + entry.id + "]";
+			entry.searchLower = ToLowerAscii(entry.displayLabel + " " + entry.category);
+			built.push_back(std::move(entry));
+		}
+
+		if (built.empty())
+		{
+			return;
+		}
+
+		const size_t indexedCount = built.size();
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			g_titleCatalog = std::move(built);
+			g_titleCatalogBuilt = true;
+			++g_titleCatalogVersion;
+			if (g_selectedTitleId.empty() && !g_titleCatalog.empty())
+			{
+				g_selectedTitleId = g_titleCatalog.front().id;
+			}
+		}
+
+		Console.Write("[RLM Items] Indexed " + std::to_string(indexedCount) + " titles.");
+	}
+
 	UProduct_TA* FindProductById(UProductDatabase_TA* db, int32_t productId)
 	{
 		if (!IsValidUObject(db, false))
@@ -338,6 +567,46 @@ namespace
 		return nullptr;
 	}
 
+	int32_t FindPlayerTitleProductId(UProductDatabase_TA* db)
+	{
+		if (!IsValidUObject(db, false) || db->Products_New.size() <= 0)
+		{
+			return kDefaultPlayerTitleProductId;
+		}
+
+		if (kDefaultPlayerTitleProductId < db->Products_New.size())
+		{
+			UProduct_TA* defProd = db->Products_New.at(kDefaultPlayerTitleProductId);
+			if (IsValidUObject(defProd, false))
+			{
+				const std::string slot = ToLowerAscii(ReadSlotName(defProd));
+				const std::string name = ToLowerAscii(ReadProductName(defProd, 0));
+				if (slot.find("title") != std::string::npos || name.find("title") != std::string::npos)
+				{
+					return kDefaultPlayerTitleProductId;
+				}
+			}
+		}
+
+		const int32_t count = db->Products_New.size();
+		for (int32_t i = 1; i < count; ++i)
+		{
+			UProduct_TA* prod = db->Products_New.at(i);
+			if (!IsValidUObject(prod, false))
+			{
+				continue;
+			}
+			const std::string slot = ToLowerAscii(ReadSlotName(prod));
+			const std::string name = ToLowerAscii(ReadProductName(prod, 0));
+			if (slot.find("title") != std::string::npos || name == "playertitle" || name == "player title")
+			{
+				return i;
+			}
+		}
+
+		return kDefaultPlayerTitleProductId;
+	}
+
 	FProductInstanceID MakeInstanceId(int32_t productId)
 	{
 		const uint64_t nowSec = static_cast<uint64_t>(
@@ -356,11 +625,75 @@ namespace
 		return id;
 	}
 
+	uint64_t CurrentUnixSeconds()
+	{
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::seconds>(
+				std::chrono::system_clock::now().time_since_epoch()).count());
+	}
+
 	void SetStatus(const std::string& text, bool isError)
 	{
 		std::lock_guard<std::mutex> lock(g_itemsMutex);
 		g_statusText = text;
 		g_statusIsError = isError;
+	}
+
+	UOnlineProduct_TA* CallNativeCreateOnlineProduct(FOnlineProductData& productData)
+	{
+		UClass* utilClass = UProductUtil_TA::StaticClass();
+		UFunction* fn = UFunction::FindFunction("Function TAGame.ProductUtil_TA.CreateOnlineProduct");
+		if (!utilClass || !fn)
+		{
+			return nullptr;
+		}
+
+		fn->FunctionFlags |= kFuncNativeFlag;
+
+		UProductUtil_TA_execCreateOnlineProduct_Params params;
+		std::memset(&params, 0, sizeof(params));
+		std::memcpy(&params.ProductData, &productData, sizeof(productData));
+
+		utilClass->ProcessEvent(fn, &params, nullptr);
+
+		std::memcpy(&productData, &params.ProductData, sizeof(params.ProductData));
+		return params.ReturnValue;
+	}
+
+	void GrantOnlineProduct(USaveData_TA* saveData, UOnlineProduct_TA* onlineProduct)
+	{
+		FString emptyMsg(L"");
+		saveData->eventGiveOnlineProduct(onlineProduct, emptyMsg, 0.0f);
+		saveData->GiveOnlineProductHelper(onlineProduct);
+		saveData->OnNewOnlineProduct(onlineProduct, emptyMsg);
+		saveData->EventNewOnlineProduct(saveData, onlineProduct, emptyMsg);
+
+		if (IsValidUObject(saveData->OnlineProductSet, false))
+		{
+			saveData->OnlineProductSet->Add(onlineProduct);
+		}
+	}
+
+	void RefreshPlayerTitlesUI(USaveData_TA* saveData, UOnlineProduct_TA* onlineProduct)
+	{
+		TArray<UObject*>* objects = UObject::GObjObjects();
+		if (!objects)
+		{
+			return;
+		}
+
+		FString emptyMsg(L"");
+		const int32_t count = objects->size();
+		for (int32_t i = count - 1; i >= 0; --i)
+		{
+			UGFxData_PlayerTitles_TA* ptData = TryCastActiveObject<UGFxData_PlayerTitles_TA>(objects->at(i));
+			if (!ptData)
+			{
+				continue;
+			}
+			ptData->HandleNewOnlineProduct(saveData, onlineProduct, emptyMsg);
+			ptData->UpdatePlayerTitles();
+		}
 	}
 
 	void SpawnProductById(int32_t productId)
@@ -395,16 +728,9 @@ namespace
 		productData.InstanceID = MakeInstanceId(productId);
 		productData.SeriesID = 0;
 		productData.TradeHold = 0;
-		productData.AddedTimestamp = static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::seconds>(
-				std::chrono::system_clock::now().time_since_epoch()).count());
+		productData.AddedTimestamp = CurrentUnixSeconds();
 
-		UOnlineProduct_TA* utilProduct = nullptr;
-		if (UProductUtil_TA::StaticClass() && Instances.FindStaticFunction("Function TAGame.ProductUtil_TA.CreateOnlineProduct"))
-		{
-			utilProduct = UProductUtil_TA::CreateOnlineProduct(productData);
-		}
-
+		UOnlineProduct_TA* utilProduct = CallNativeCreateOnlineProduct(productData);
 		UGFxData_ContainerDrops_TA* drops = FindActiveObject<UGFxData_ContainerDrops_TA>();
 		UOnlineProduct_TA* onlineProduct = nullptr;
 
@@ -420,7 +746,8 @@ namespace
 				onlineProduct = drops->CreateTempOnlineProduct(productData);
 			}
 		}
-		else if (IsValidUObject(utilProduct, false))
+
+		if (!IsValidUObject(onlineProduct, false) && IsValidUObject(utilProduct, false))
 		{
 			onlineProduct = utilProduct;
 		}
@@ -440,21 +767,114 @@ namespace
 			return;
 		}
 
-		FString emptyMsg(L"");
-		saveData->eventGiveOnlineProduct(onlineProduct, emptyMsg, 0.0f);
-		saveData->GiveOnlineProductHelper(onlineProduct);
-		saveData->OnNewOnlineProduct(onlineProduct, emptyMsg);
-		saveData->EventNewOnlineProduct(saveData, onlineProduct, emptyMsg);
-
-		if (IsValidUObject(saveData->OnlineProductSet, false))
-		{
-			saveData->OnlineProductSet->Add(onlineProduct);
-		}
+		GrantOnlineProduct(saveData, onlineProduct);
 
 		const std::string itemName = ReadProductName(productDef, productId);
 		const std::string status = "Spawned: " + itemName + " (#" + std::to_string(productId) + ")";
 		SetStatus(status, false);
 		Console.Write("[RLM Items] " + status);
+	}
+
+	std::string ResolveTitleDisplayText(const std::string& titleId)
+	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		for (const TitleEntry& entry : g_titleCatalog)
+		{
+			if (entry.id == titleId)
+			{
+				return entry.text;
+			}
+		}
+		return titleId;
+	}
+
+	void SpawnTitleById(const std::string& titleId)
+	{
+		if (titleId.empty())
+		{
+			SetStatus("Select a title first", true);
+			return;
+		}
+
+		USaveData_TA* saveData = FindSaveData();
+		if (!saveData)
+		{
+			SetStatus("SaveData unavailable", true);
+			Console.Write("[RLM Items] SaveData unavailable for title spawn.");
+			return;
+		}
+
+		UProductDatabase_TA* db = FindProductDatabase();
+		const int32_t productId = FindPlayerTitleProductId(db);
+		const std::wstring wideTitleId = Utf8ToWide(titleId);
+		if (wideTitleId.empty())
+		{
+			SetStatus("Invalid title ID", true);
+			return;
+		}
+
+		FName titleKey = FindNameExactOrInsensitive(L"TitleId");
+		if (!titleKey.IsValid())
+		{
+			SetStatus("TitleId attribute unavailable", true);
+			Console.Write("[RLM Items] TitleId FName not found.");
+			return;
+		}
+
+		std::vector<FOnlineProductAttribute> attrs(1);
+		attrs[0].Key = titleKey;
+		attrs[0].Value = FString(wideTitleId.c_str());
+
+		TArrayRawView attrView{};
+		attrView.data = attrs.data();
+		attrView.count = 1;
+		attrView.max = 1;
+
+		FOnlineProductData productData{};
+		productData.ProductID = productId;
+		productData.InstanceID = MakeInstanceId(productId);
+		productData.SeriesID = 0;
+		productData.TradeHold = 0;
+		productData.AddedTimestamp = CurrentUnixSeconds();
+		std::memcpy(&productData.Attributes, &attrView, sizeof(attrView));
+
+		UOnlineProduct_TA* utilProduct = CallNativeCreateOnlineProduct(productData);
+		UGFxData_ContainerDrops_TA* drops = FindActiveObject<UGFxData_ContainerDrops_TA>();
+		UOnlineProduct_TA* onlineProduct = nullptr;
+
+		if (IsValidUObject(utilProduct, false))
+		{
+			if (drops && Instances.FindStaticFunction("Function TAGame.GFxData_ContainerDrops_TA.CreateTempOnlineProduct"))
+			{
+				FOnlineProductData tempData = utilProduct->InstanceOnlineProductData();
+				onlineProduct = drops->CreateTempOnlineProduct(tempData);
+			}
+			if (!IsValidUObject(onlineProduct, false))
+			{
+				onlineProduct = utilProduct;
+			}
+		}
+
+		if (!IsValidUObject(onlineProduct, false))
+		{
+			SetStatus("Title spawn failed", true);
+			Console.Write("[RLM Items] Failed to create title OnlineProduct for " + titleId + " (pid=" + std::to_string(productId) + ")");
+			return;
+		}
+
+		bool hasTitleAttr = false;
+		if (UClass* titleAttrCls = UProductAttribute_TitleID_TA::StaticClass())
+		{
+			hasTitleAttr = IsValidUObject(onlineProduct->GetAttribute(titleAttrCls), false);
+		}
+
+		GrantOnlineProduct(saveData, onlineProduct);
+		RefreshPlayerTitlesUI(saveData, onlineProduct);
+
+		const std::string titleText = ResolveTitleDisplayText(titleId);
+		const std::string status = "Spawned title: " + titleText + " [" + titleId + "]";
+		SetStatus(status, false);
+		Console.Write("[RLM Items] " + status + " (pid=" + std::to_string(productId) + ", attr=" + std::string(hasTitleAttr ? "ok" : "missing") + ")");
 	}
 
 	std::vector<std::string> SplitLowerTokens(const std::string& query)
@@ -483,10 +903,22 @@ namespace
 		return tokens;
 	}
 
-	void RebuildFilteredLocked(const std::string& query, bool autoSelectFirst)
+	bool MatchesTokens(const std::string& searchLower, const std::vector<std::string>& tokens)
 	{
-		g_filteredRows.clear();
-		g_totalMatches = 0;
+		for (const std::string& tok : tokens)
+		{
+			if (searchLower.find(tok) == std::string::npos)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void RebuildFilteredItemsLocked(const std::string& query, bool autoSelectFirst)
+	{
+		g_filteredItems.clear();
+		g_totalItemMatches = 0;
 
 		const std::vector<std::string> tokens = SplitLowerTokens(query);
 		int32_t exactQueryId = 0;
@@ -498,8 +930,8 @@ namespace
 			{
 				if (entry.id == exactQueryId)
 				{
-					g_filteredRows.push_back({ entry.id, entry.displayLabel });
-					++g_totalMatches;
+					g_filteredItems.push_back({ entry.id, entry.displayLabel });
+					++g_totalItemMatches;
 					break;
 				}
 			}
@@ -511,32 +943,111 @@ namespace
 			{
 				continue;
 			}
-
-			bool matched = true;
-			for (const std::string& tok : tokens)
-			{
-				if (entry.searchLower.find(tok) == std::string::npos)
-				{
-					matched = false;
-					break;
-				}
-			}
-
-			if (!matched)
+			if (!MatchesTokens(entry.searchLower, tokens))
 			{
 				continue;
 			}
 
-			++g_totalMatches;
-			if (g_filteredRows.size() < kMaxVisibleMatches)
+			++g_totalItemMatches;
+			if (g_filteredItems.size() < kMaxVisibleMatches)
 			{
-				g_filteredRows.push_back({ entry.id, entry.displayLabel });
+				g_filteredItems.push_back({ entry.id, entry.displayLabel });
 			}
 		}
 
-		if (autoSelectFirst && !g_filteredRows.empty())
+		if (autoSelectFirst && !g_filteredItems.empty())
 		{
-			g_selectedId = g_filteredRows.front().id;
+			g_selectedItemId = g_filteredItems.front().id;
+		}
+	}
+
+	void RebuildFilteredTitlesLocked(const std::string& query, bool autoSelectFirst)
+	{
+		g_filteredTitles.clear();
+		g_totalTitleMatches = 0;
+
+		const std::vector<std::string> tokens = SplitLowerTokens(query);
+		const std::string queryLower = ToLowerAscii(query);
+
+		std::string exactId;
+		if (!queryLower.empty() && tokens.size() == 1)
+		{
+			for (const TitleEntry& entry : g_titleCatalog)
+			{
+				if (ToLowerAscii(entry.id) == queryLower)
+				{
+					exactId = entry.id;
+					g_filteredTitles.push_back({ entry.id, entry.displayLabel });
+					++g_totalTitleMatches;
+					break;
+				}
+			}
+		}
+
+		for (const TitleEntry& entry : g_titleCatalog)
+		{
+			if (!exactId.empty() && entry.id == exactId)
+			{
+				continue;
+			}
+			if (!MatchesTokens(entry.searchLower, tokens))
+			{
+				continue;
+			}
+
+			++g_totalTitleMatches;
+			if (g_filteredTitles.size() < kMaxVisibleMatches)
+			{
+				g_filteredTitles.push_back({ entry.id, entry.displayLabel });
+			}
+		}
+
+		if (autoSelectFirst && !g_filteredTitles.empty())
+		{
+			g_selectedTitleId = g_filteredTitles.front().id;
+		}
+	}
+
+	bool RenderModeSwitchButton(const char* label, bool active, float width)
+	{
+		const ImGuiStyle& style = ImGui::GetStyle();
+		if (active)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.45f, 0.78f, 0.95f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.50f, 0.84f, 1.00f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.20f, 0.40f, 0.72f, 1.00f));
+		}
+		else
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_FrameBg]);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, style.Colors[ImGuiCol_FrameBgHovered]);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, style.Colors[ImGuiCol_FrameBgActive]);
+		}
+		const bool clicked = ImGui::Button(label, ImVec2(width, 0.0f));
+		ImGui::PopStyleColor(3);
+		return clicked;
+	}
+
+	void RenderStatusFooter(const std::string& statusCopy, bool statusErrCopy, bool catalogReady, size_t totalMatchesCopy)
+	{
+		if (!statusCopy.empty())
+		{
+			if (statusErrCopy)
+			{
+				ImGui::TextColored(ImVec4(0.92f, 0.42f, 0.42f, 1.00f), "%s", statusCopy.c_str());
+			}
+			else
+			{
+				ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.00f), "%s", statusCopy.c_str());
+			}
+		}
+		else if (catalogReady)
+		{
+			ImGui::TextDisabled("%zu matches  (double click or Spawn)", totalMatchesCopy);
+		}
+		else
+		{
+			ImGui::TextDisabled("Ready");
 		}
 	}
 
@@ -548,20 +1059,34 @@ namespace
 		}
 
 		TryBuildCatalog();
+		TryBuildTitleCatalog();
 
-		int32_t pendingId = 0;
+		int32_t pendingItemId = 0;
+		std::string pendingTitleId;
 		{
 			std::lock_guard<std::mutex> lock(g_itemsMutex);
-			if (!g_spawnRequested)
+			if (g_itemSpawnRequested)
 			{
-				return;
+				pendingItemId = g_pendingProductId;
+				g_itemSpawnRequested = false;
+				g_pendingProductId = 0;
 			}
-			pendingId = g_pendingProductId;
-			g_spawnRequested = false;
-			g_pendingProductId = 0;
+			if (g_titleSpawnRequested)
+			{
+				pendingTitleId = std::move(g_pendingTitleId);
+				g_titleSpawnRequested = false;
+				g_pendingTitleId.clear();
+			}
 		}
 
-		SpawnProductById(pendingId);
+		if (pendingItemId > 0)
+		{
+			SpawnProductById(pendingItemId);
+		}
+		if (!pendingTitleId.empty())
+		{
+			SpawnTitleById(pendingTitleId);
+		}
 	}
 }
 
@@ -570,16 +1095,31 @@ void ItemsMod::Initialize()
 	{
 		std::lock_guard<std::mutex> lock(g_itemsMutex);
 		g_unloading.store(false);
+		g_activeMode = SpawnerMode::Items;
+
 		g_catalog.clear();
 		g_catalogBuilt = false;
 		g_catalogVersion = 0;
-		g_filteredRows.clear();
-		g_totalMatches = 0;
-		g_filterInitialized = false;
-		g_lastQuery.clear();
+		g_filteredItems.clear();
+		g_totalItemMatches = 0;
+		g_itemFilterInitialized = false;
+		g_lastItemQuery.clear();
 		g_lastCatalogVersion = 0;
-		g_spawnRequested = false;
+
+		g_titleCatalog.clear();
+		g_titleCatalogBuilt = false;
+		g_titleCatalogVersion = 0;
+		g_filteredTitles.clear();
+		g_totalTitleMatches = 0;
+		g_titleFilterInitialized = false;
+		g_lastTitleQuery.clear();
+		g_lastTitleCatalogVersion = 0;
+		g_selectedTitleId.clear();
+
+		g_itemSpawnRequested = false;
 		g_pendingProductId = 0;
+		g_titleSpawnRequested = false;
+		g_pendingTitleId.clear();
 		g_statusText.clear();
 		g_statusIsError = false;
 	}
@@ -598,8 +1138,10 @@ void ItemsMod::PrepareUnload()
 {
 	std::lock_guard<std::mutex> lock(g_itemsMutex);
 	g_unloading.store(true);
-	g_spawnRequested = false;
+	g_itemSpawnRequested = false;
 	g_pendingProductId = 0;
+	g_titleSpawnRequested = false;
+	g_pendingTitleId.clear();
 }
 
 bool ItemsMod::IsRestorePending()
@@ -621,139 +1163,247 @@ void ItemsMod::RenderSection()
 		cardH = 340.0f;
 	}
 
-	if (GUIComponent::BeginCard("##loadout_spawner", "Item Spawner", 0.0f, cardH))
+	SpawnerMode modeCopy = SpawnerMode::Items;
 	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		modeCopy = g_activeMode;
+	}
+
+	const char* cardTitle = (modeCopy == SpawnerMode::Titles) ? "Title Spawner" : "Item Spawner";
+	if (GUIComponent::BeginCard("##loadout_spawner", cardTitle, 0.0f, cardH))
+	{
+		const float modeBtnW = 58.0f;
+		const float spawnBtnW = 84.0f;
+		const float fixedW = (modeBtnW * 2.0f) + spawnBtnW + (style.ItemSpacing.x * 3.0f);
 		const float availW = ImGui::GetContentRegionAvail().x;
-		const float btnW = 90.0f;
-		const float inputW = (availW - btnW - style.ItemSpacing.x > 120.0f) ? (availW - btnW - style.ItemSpacing.x) : 120.0f;
+		const float inputW = (availW - fixedW > 110.0f) ? (availW - fixedW) : 110.0f;
+
+		if (RenderModeSwitchButton("Items", modeCopy == SpawnerMode::Items, modeBtnW))
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			g_activeMode = SpawnerMode::Items;
+			modeCopy = SpawnerMode::Items;
+		}
+		ImGui::SameLine();
+		if (RenderModeSwitchButton("Titles", modeCopy == SpawnerMode::Titles, modeBtnW))
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			g_activeMode = SpawnerMode::Titles;
+			modeCopy = SpawnerMode::Titles;
+		}
+		ImGui::SameLine();
+
+		const bool isTitles = (modeCopy == SpawnerMode::Titles);
+		char* searchBuf = isTitles ? g_titleSearchInput : g_itemSearchInput;
+		const size_t searchCap = isTitles ? sizeof(g_titleSearchInput) : sizeof(g_itemSearchInput);
+		const char* hint = isTitles ? "search title text or id (e.g. rlcs, developer)" : "search item name or id (e.g. gold rush, 32)";
 
 		ImGui::PushItemWidth(inputW);
 		const bool enterPressed = ImGui::InputTextWithHint(
-			"##item_search",
-			"search item name or id (e.g. gold rush, 32)",
-			g_searchInput,
-			sizeof(g_searchInput),
+			isTitles ? "##title_search" : "##item_search",
+			hint,
+			searchBuf,
+			searchCap,
 			ImGuiInputTextFlags_EnterReturnsTrue);
 		ImGui::PopItemWidth();
 
 		ImGui::SameLine();
-		const bool spawnClicked = ImGui::Button("Spawn", ImVec2(btnW, 0.0f));
-
-		std::vector<MatchRow> rowsCopy;
-		size_t totalMatchesCopy = 0;
-		int32_t selectedIdCopy = 0;
-		bool catalogReady = false;
-		std::string statusCopy;
-		bool statusErrCopy = false;
-
-		{
-			std::lock_guard<std::mutex> lock(g_itemsMutex);
-			const std::string curQuery(g_searchInput);
-			const bool queryChanged = (!g_filterInitialized || curQuery != g_lastQuery);
-			const bool catalogChanged = (g_catalogVersion != g_lastCatalogVersion);
-
-			if (g_catalogBuilt && (queryChanged || catalogChanged))
-			{
-				RebuildFilteredLocked(curQuery, queryChanged);
-				g_lastQuery = curQuery;
-				g_lastCatalogVersion = g_catalogVersion;
-				g_filterInitialized = true;
-			}
-
-			rowsCopy = g_filteredRows;
-			totalMatchesCopy = g_totalMatches;
-			selectedIdCopy = g_selectedId;
-			catalogReady = g_catalogBuilt;
-			statusCopy = g_statusText;
-			statusErrCopy = g_statusIsError;
-		}
-
-		int32_t spawnId = 0;
-		if (enterPressed || spawnClicked)
-		{
-			int32_t parsedId = 0;
-			const size_t len = std::strlen(g_searchInput);
-			if (ParsePositiveInt(g_searchInput, len, parsedId))
-			{
-				spawnId = parsedId;
-			}
-			else if (selectedIdCopy > 0)
-			{
-				spawnId = selectedIdCopy;
-			}
-			else if (!rowsCopy.empty())
-			{
-				spawnId = rowsCopy.front().id;
-			}
-		}
+		const bool spawnClicked = ImGui::Button("Spawn", ImVec2(spawnBtnW, 0.0f));
 
 		const float footerReserve = ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
 		const float listAvailH = ImGui::GetContentRegionAvail().y - footerReserve;
 		const float listH = (listAvailH > 110.0f) ? listAvailH : 110.0f;
 
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
-		if (ImGui::BeginChild("##item_matches", ImVec2(0.0f, listH), true))
+		if (!isTitles)
 		{
-			if (!catalogReady)
+			std::vector<ItemMatchRow> rowsCopy;
+			size_t totalMatchesCopy = 0;
+			int32_t selectedIdCopy = 0;
+			bool catalogReady = false;
+			std::string statusCopy;
+			bool statusErrCopy = false;
+
 			{
-				ImGui::TextDisabled("Loading product catalog...");
-			}
-			else if (rowsCopy.empty())
-			{
-				ImGui::TextDisabled("No matching items");
-			}
-			else
-			{
-				for (const MatchRow& row : rowsCopy)
+				std::lock_guard<std::mutex> lock(g_itemsMutex);
+				const std::string currentQuery(g_itemSearchInput);
+				const bool queryChanged = (!g_itemFilterInitialized || currentQuery != g_lastItemQuery);
+				const bool catalogChanged = (g_catalogVersion != g_lastCatalogVersion);
+
+				if (g_catalogBuilt && (queryChanged || catalogChanged))
 				{
-					const bool selected = (row.id == selectedIdCopy);
-					if (ImGui::Selectable(row.label.c_str(), selected))
+					RebuildFilteredItemsLocked(currentQuery, queryChanged);
+					g_lastItemQuery = currentQuery;
+					g_lastCatalogVersion = g_catalogVersion;
+					g_itemFilterInitialized = true;
+				}
+
+				rowsCopy = g_filteredItems;
+				totalMatchesCopy = g_totalItemMatches;
+				selectedIdCopy = g_selectedItemId;
+				catalogReady = g_catalogBuilt;
+				statusCopy = g_statusText;
+				statusErrCopy = g_statusIsError;
+			}
+
+			int32_t spawnId = 0;
+			if (enterPressed || spawnClicked)
+			{
+				int32_t parsedId = 0;
+				const size_t len = std::strlen(g_itemSearchInput);
+				if (ParsePositiveInt(g_itemSearchInput, len, parsedId))
+				{
+					spawnId = parsedId;
+				}
+				else if (selectedIdCopy > 0)
+				{
+					spawnId = selectedIdCopy;
+				}
+				else if (!rowsCopy.empty())
+				{
+					spawnId = rowsCopy.front().id;
+				}
+			}
+
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+			if (ImGui::BeginChild("##item_matches", ImVec2(0.0f, listH), true))
+			{
+				if (!catalogReady)
+				{
+					ImGui::TextDisabled("Loading product catalog...");
+				}
+				else if (rowsCopy.empty())
+				{
+					ImGui::TextDisabled("No matching items");
+				}
+				else
+				{
+					for (const ItemMatchRow& row : rowsCopy)
 					{
-						selectedIdCopy = row.id;
-						std::lock_guard<std::mutex> lock(g_itemsMutex);
-						g_selectedId = row.id;
-					}
-					if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-					{
-						spawnId = row.id;
+						const bool selected = (row.id == selectedIdCopy);
+						if (ImGui::Selectable(row.label.c_str(), selected))
+						{
+							selectedIdCopy = row.id;
+							std::lock_guard<std::mutex> lock(g_itemsMutex);
+							g_selectedItemId = row.id;
+						}
+						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+						{
+							spawnId = row.id;
+						}
 					}
 				}
 			}
-		}
-		ImGui::EndChild();
-		ImGui::PopStyleVar(2);
+			ImGui::EndChild();
+			ImGui::PopStyleVar(2);
 
-		if (!statusCopy.empty())
-		{
-			if (statusErrCopy)
+			RenderStatusFooter(statusCopy, statusErrCopy, catalogReady, totalMatchesCopy);
+
+			if (spawnId > 0)
 			{
-				ImGui::TextColored(ImVec4(0.92f, 0.42f, 0.42f, 1.00f), "%s", statusCopy.c_str());
+				std::lock_guard<std::mutex> lock(g_itemsMutex);
+				if (!g_unloading.load())
+				{
+					g_pendingProductId = spawnId;
+					g_selectedItemId = spawnId;
+					g_itemSpawnRequested = true;
+					g_statusText = "Spawning...";
+					g_statusIsError = false;
+				}
 			}
-			else
-			{
-				ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.00f), "%s", statusCopy.c_str());
-			}
-		}
-		else if (catalogReady)
-		{
-			ImGui::TextDisabled("%zu matches  (double click or Spawn)", totalMatchesCopy);
 		}
 		else
 		{
-			ImGui::TextDisabled("Ready");
-		}
+			std::vector<TitleMatchRow> rowsCopy;
+			size_t totalMatchesCopy = 0;
+			std::string selectedIdCopy;
+			bool catalogReady = false;
+			std::string statusCopy;
+			bool statusErrCopy = false;
 
-		if (spawnId > 0)
-		{
-			std::lock_guard<std::mutex> lock(g_itemsMutex);
-			if (!g_unloading.load())
 			{
-				g_pendingProductId = spawnId;
-				g_selectedId = spawnId;
-				g_spawnRequested = true;
-				g_statusText = "Spawning...";
-				g_statusIsError = false;
+				std::lock_guard<std::mutex> lock(g_itemsMutex);
+				const std::string currentQuery(g_titleSearchInput);
+				const bool queryChanged = (!g_titleFilterInitialized || currentQuery != g_lastTitleQuery);
+				const bool catalogChanged = (g_titleCatalogVersion != g_lastTitleCatalogVersion);
+
+				if (g_titleCatalogBuilt && (queryChanged || catalogChanged))
+				{
+					RebuildFilteredTitlesLocked(currentQuery, queryChanged);
+					g_lastTitleQuery = currentQuery;
+					g_lastTitleCatalogVersion = g_titleCatalogVersion;
+					g_titleFilterInitialized = true;
+				}
+
+				rowsCopy = g_filteredTitles;
+				totalMatchesCopy = g_totalTitleMatches;
+				selectedIdCopy = g_selectedTitleId;
+				catalogReady = g_titleCatalogBuilt;
+				statusCopy = g_statusText;
+				statusErrCopy = g_statusIsError;
+			}
+
+			std::string spawnTitleId;
+			if (enterPressed || spawnClicked)
+			{
+				if (!selectedIdCopy.empty())
+				{
+					spawnTitleId = selectedIdCopy;
+				}
+				else if (!rowsCopy.empty())
+				{
+					spawnTitleId = rowsCopy.front().id;
+				}
+			}
+
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+			if (ImGui::BeginChild("##title_matches", ImVec2(0.0f, listH), true))
+			{
+				if (!catalogReady)
+				{
+					ImGui::TextDisabled("Loading title catalog...");
+				}
+				else if (rowsCopy.empty())
+				{
+					ImGui::TextDisabled("No matching titles");
+				}
+				else
+				{
+					for (const TitleMatchRow& row : rowsCopy)
+					{
+						const bool selected = (row.id == selectedIdCopy);
+						ImGui::PushID(row.id.c_str());
+						if (ImGui::Selectable(row.label.c_str(), selected))
+						{
+							selectedIdCopy = row.id;
+							std::lock_guard<std::mutex> lock(g_itemsMutex);
+							g_selectedTitleId = row.id;
+						}
+						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+						{
+							spawnTitleId = row.id;
+						}
+						ImGui::PopID();
+					}
+				}
+			}
+			ImGui::EndChild();
+			ImGui::PopStyleVar(2);
+
+			RenderStatusFooter(statusCopy, statusErrCopy, catalogReady, totalMatchesCopy);
+
+			if (!spawnTitleId.empty())
+			{
+				std::lock_guard<std::mutex> lock(g_itemsMutex);
+				if (!g_unloading.load())
+				{
+					g_pendingTitleId = spawnTitleId;
+					g_selectedTitleId = spawnTitleId;
+					g_titleSpawnRequested = true;
+					g_statusText = "Spawning title...";
+					g_statusIsError = false;
+				}
 			}
 		}
 	}
