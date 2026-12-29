@@ -1,6 +1,7 @@
 #include "Render.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include "../../Components/Components/Widgets.hpp"
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -1304,44 +1305,40 @@ void RenderMod::RenderTab()
 	bool changed = false;
 	bool triggerReset = false;
 
-	const float leftW = GUIComponent::HalfColumnWidth();
+	const Widgets::HeaderResult header = Widgets::PageHeader("Render", &uiState.enabled);
+	changed |= header.toggled;
+	triggerReset = header.reset;
 
-	if (GUIComponent::BeginCard("##render_world", "World & Background", leftW, 0.0f))
+	if (Widgets::BeginPanel("##render_world", "World", 6, Widgets::HalfWidth()))
 	{
-		changed |= ImGui::Checkbox("Enable", &uiState.enabled);
-		ImGui::Separator();
-		changed |= ImGui::Checkbox("Hide Background", &uiState.hideBackground);
-		changed |= ImGui::Checkbox("Hide Sky & Fog", &uiState.hideFogAndSky);
-		changed |= ImGui::Checkbox("Hide Crowd", &uiState.hideCrowd);
-		changed |= ImGui::Checkbox("Hide Particles", &uiState.hideParticles);
-		changed |= ImGui::Checkbox("Hide Decals & Flares", &uiState.hideDecalsAndFlares);
-		changed |= ImGui::Checkbox("Disable World Render", &uiState.disableWorldRender);
-		ImGui::Separator();
-		ImGui::Spacing();
-		if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
-		{
-			triggerReset = true;
-		}
+		changed |= Widgets::Checkbox("Hide Background", &uiState.hideBackground);
+		changed |= Widgets::Checkbox("Hide Sky & Fog", &uiState.hideFogAndSky);
+		changed |= Widgets::Checkbox("Hide Crowd", &uiState.hideCrowd);
+		changed |= Widgets::Checkbox("Hide Particles", &uiState.hideParticles);
+		changed |= Widgets::Checkbox("Hide Decals & Flares", &uiState.hideDecalsAndFlares);
+		changed |= Widgets::Checkbox("Disable World Render", &uiState.disableWorldRender);
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
 
 	ImGui::SameLine();
 
-	if (GUIComponent::BeginCard("##render_pp", "Post Process & Lighting", 0.0f, 0.0f))
+	if (Widgets::BeginPanel("##render_effects", "Effects", 6))
 	{
-		changed |= ImGui::Checkbox("Disable Post Process", &uiState.disablePostProcess);
-		changed |= ImGui::Checkbox("Disable Bloom", &uiState.disableBloom);
-		changed |= ImGui::Checkbox("Disable Motion Blur", &uiState.disableMotionBlur);
-		changed |= ImGui::Checkbox("Disable Depth of Field", &uiState.disableDOF);
-		changed |= ImGui::Checkbox("Disable World Lights", &uiState.disableLights);
-		ImGui::Separator();
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(95.0f));
-		changed |= ImGui::SliderFloat("Exposure", &uiState.exposure, 0.20f, 3.00f, "%.2f");
-		changed |= ImGui::SliderFloat("Desaturation", &uiState.desaturation, 0.00f, 1.00f, "%.2f");
-		changed |= ImGui::SliderFloat("Bloom Scale", &uiState.bloomScale, 0.00f, 3.00f, "%.2fx");
-		ImGui::PopItemWidth();
+		changed |= Widgets::Checkbox("Disable Post Process", &uiState.disablePostProcess);
+		changed |= Widgets::Checkbox("Disable Bloom", &uiState.disableBloom);
+		changed |= Widgets::Checkbox("Disable Motion Blur", &uiState.disableMotionBlur);
+		changed |= Widgets::Checkbox("Disable Depth of Field", &uiState.disableDOF);
+		changed |= Widgets::Checkbox("Disable World Lights", &uiState.disableLights);
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
+
+	if (Widgets::BeginPanel("##render_lighting", "Lighting", 3))
+	{
+		changed |= Widgets::Slider("Exposure", &uiState.exposure, 0.20f, 3.00f, "%.2f");
+		changed |= Widgets::Slider("Desaturation", &uiState.desaturation, 0.00f, 1.00f, "%.2f");
+		changed |= Widgets::Slider("Bloom Scale", &uiState.bloomScale, 0.00f, 3.00f, "%.2fx");
+	}
+	Widgets::EndPanel();
 
 	if (changed || triggerReset)
 	{

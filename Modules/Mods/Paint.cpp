@@ -1,6 +1,7 @@
 #include "Paint.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include "../../Components/Components/Widgets.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -422,44 +423,25 @@ void PaintMod::RenderTab()
 	bool changed = false;
 	bool triggerReset = false;
 
-	const float leftW = GUIComponent::HalfColumnWidth();
+	const Widgets::HeaderResult header = Widgets::PageHeader("Paint", &uiState.enabled);
+	changed |= header.toggled;
+	triggerReset = header.reset;
 
-	if (GUIComponent::BeginCard("##loadout_paint", "Car Paint", leftW, 0.0f))
+	if (Widgets::BeginPanel("##paint_colors", "Colors", 3))
 	{
-		changed |= ImGui::Checkbox("Enable", &uiState.enabled);
-		ImGui::Separator();
-		changed |= ImGui::Checkbox("Rainbow Primary", &uiState.rainbowPrimary);
-		if (ImGui::GetContentRegionAvail().x >= 260.0f)
-		{
-			ImGui::SameLine();
-		}
-		changed |= ImGui::Checkbox("Rainbow Accent", &uiState.rainbowAccent);
-		changed |= ImGui::Checkbox("All Cars", &uiState.allCars);
-		ImGui::Separator();
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(85.0f));
-		changed |= ImGui::SliderFloat("Speed", &uiState.speed, 0.05f, 3.00f, "%.2f/s");
-		changed |= ImGui::SliderFloat("Hue Offset", &uiState.hueOffset, 0.00f, 1.00f, "%.2f");
-		changed |= ImGui::SliderFloat("Glow", &uiState.glow, 0.50f, 5.00f, "%.2fx");
-		ImGui::PopItemWidth();
-		ImGui::Separator();
-		ImGui::Spacing();
-		if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
-		{
-			triggerReset = true;
-		}
+		changed |= Widgets::ColorRow("Primary", uiState.primary, &uiState.rainbowPrimary);
+		changed |= Widgets::ColorRow("Accent", uiState.accent, &uiState.rainbowAccent);
+		changed |= Widgets::Checkbox("All Cars", &uiState.allCars);
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
 
-	ImGui::SameLine();
-
-	if (GUIComponent::BeginCard("##loadout_colors", "Custom Colors", 0.0f, 0.0f))
+	if (Widgets::BeginPanel("##paint_effect", "Effect", 3))
 	{
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(70.0f));
-		changed |= ImGui::ColorEdit3("Primary", uiState.primary);
-		changed |= ImGui::ColorEdit3("Accent", uiState.accent);
-		ImGui::PopItemWidth();
+		changed |= Widgets::Slider("Speed", &uiState.speed, 0.05f, 3.00f, "%.2f/s");
+		changed |= Widgets::Slider("Hue Offset", &uiState.hueOffset, 0.00f, 1.00f, "%.2f");
+		changed |= Widgets::Slider("Glow", &uiState.glow, 0.50f, 5.00f, "%.2fx");
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
 
 	if (changed || triggerReset)
 	{

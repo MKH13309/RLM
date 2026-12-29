@@ -18,6 +18,7 @@ set(RLM_SOURCES
     Components/Components/Instances.cpp
     Components/Components/Manager.cpp
     Components/Components/GUI.cpp
+    Components/Components/Widgets.cpp
     Extensions/Extensions/Colors.cpp
     Extensions/Extensions/Formatting.cpp
     Extensions/Extensions/Math.cpp

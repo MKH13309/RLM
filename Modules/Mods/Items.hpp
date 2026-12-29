@@ -7,5 +7,6 @@ public:
 	static void Initialize();
 	static void PrepareUnload();
 	static bool IsRestorePending();
-	static void RenderSection();
+	static void RenderItemsTab();
+	static void RenderTitlesTab();
 };

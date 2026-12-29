@@ -1,6 +1,7 @@
 #include "Items.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include "../../Components/Components/Widgets.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -19,12 +20,6 @@
 
 namespace
 {
-	enum class SpawnerMode
-	{
-		Items,
-		Titles
-	};
-
 	struct ProductEntry
 	{
 		int32_t id = 0;
@@ -64,13 +59,14 @@ namespace
 	struct ItemMatchRow
 	{
 		int32_t id = 0;
-		std::string label;
+		std::string name;
+		std::string slot;
 	};
 
 	struct TitleMatchRow
 	{
 		std::string id;
-		std::string label;
+		std::string text;
 	};
 
 	struct TArrayRawView
@@ -121,7 +117,6 @@ namespace
 	std::atomic<bool> g_unloading{ false };
 	std::atomic<uint64_t> g_spawnSeq{ 1 };
 
-	SpawnerMode g_activeMode = SpawnerMode::Items;
 
 	std::vector<ProductEntry> g_catalog;
 	uint64_t g_catalogVersion = 0;
@@ -167,6 +162,7 @@ namespace
 
 	std::string g_statusText;
 	bool g_statusIsError = false;
+	bool g_statusIsTitle = false;
 
 	std::string ToLowerAscii(const std::string& s)
 	{
@@ -1656,7 +1652,7 @@ namespace
 			{
 				if (entry.id == exactQueryId)
 				{
-					g_filteredItems.push_back({ entry.id, entry.displayLabel });
+					g_filteredItems.push_back({ entry.id, entry.name, entry.slot });
 					++g_totalItemMatches;
 					break;
 				}
@@ -1677,7 +1673,7 @@ namespace
 			++g_totalItemMatches;
 			if (g_filteredItems.size() < kMaxVisibleMatches)
 			{
-				g_filteredItems.push_back({ entry.id, entry.displayLabel });
+				g_filteredItems.push_back({ entry.id, entry.name, entry.slot });
 			}
 		}
 
@@ -1703,7 +1699,7 @@ namespace
 				if (ToLowerAscii(entry.id) == queryLower)
 				{
 					exactId = entry.id;
-					g_filteredTitles.push_back({ entry.id, entry.displayLabel });
+					g_filteredTitles.push_back({ entry.id, entry.text });
 					++g_totalTitleMatches;
 					break;
 				}
@@ -1724,7 +1720,7 @@ namespace
 			++g_totalTitleMatches;
 			if (g_filteredTitles.size() < kMaxVisibleMatches)
 			{
-				g_filteredTitles.push_back({ entry.id, entry.displayLabel });
+				g_filteredTitles.push_back({ entry.id, entry.text });
 			}
 		}
 
@@ -1734,86 +1730,51 @@ namespace
 		}
 	}
 
-	bool RenderModeSwitchButton(const char* label, bool active, float width)
+	std::string BuildStatusLocked(bool titles, bool catalogReady, size_t totalMatches)
 	{
-		const ImGuiStyle& style = ImGui::GetStyle();
-		if (active)
+		if (!g_statusText.empty() && g_statusIsTitle == titles)
 		{
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.45f, 0.78f, 0.95f));
-			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.50f, 0.84f, 1.00f));
-			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.20f, 0.40f, 0.72f, 1.00f));
+			return g_statusText;
 		}
-		else
-		{
-			ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_FrameBg]);
-			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, style.Colors[ImGuiCol_FrameBgHovered]);
-			ImGui::PushStyleColor(ImGuiCol_ButtonActive, style.Colors[ImGuiCol_FrameBgActive]);
-		}
-		const bool clicked = ImGui::Button(label, ImVec2(width, 0.0f));
-		ImGui::PopStyleColor(3);
-		return clicked;
+		return catalogReady ? std::to_string(totalMatches) + " matches" : "Loading...";
 	}
 
-	void RenderStatusFooter(const std::string& statusCopy, bool statusErrCopy, bool catalogReady, size_t totalMatchesCopy)
+	void RenderOptionDropdown(const char* label, const char* emptyLabel, const std::vector<AttributeOption>& options, std::string& value, bool enabled)
 	{
-		if (!statusCopy.empty())
+		const AttributeOption* selected = nullptr;
+		for (const AttributeOption& option : options)
 		{
-			if (statusErrCopy)
+			if (enabled && !value.empty() && option.value == value)
 			{
-				ImGui::TextColored(ImVec4(0.92f, 0.42f, 0.42f, 1.00f), "%s", statusCopy.c_str());
-			}
-			else
-			{
-				ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.00f), "%s", statusCopy.c_str());
+				selected = &option;
+				break;
 			}
 		}
-		else if (catalogReady)
+
+		const std::string preview = selected ? selected->label : emptyLabel;
+		if (!Widgets::BeginDropdown(label, preview.c_str(), (selected && selected->hasColor) ? &selected->color : nullptr, enabled))
 		{
-			ImGui::TextDisabled("%zu matches  (double click or Spawn)", totalMatchesCopy);
+			return;
 		}
-		else
+		if (Widgets::DropdownItem(emptyLabel, nullptr, value.empty()))
 		{
-			ImGui::TextDisabled("Ready");
+			value.clear();
 		}
+		for (const AttributeOption& option : options)
+		{
+			ImGui::PushID(option.value.c_str());
+			if (Widgets::DropdownItem(option.label.c_str(), option.hasColor ? &option.color : nullptr, option.value == value))
+			{
+				value = option.value;
+			}
+			ImGui::PopID();
+		}
+		Widgets::EndDropdown();
 	}
 
-	void RenderOptionCombo(const char* id, const char* emptyLabel, const std::vector<AttributeOption>& options, std::string& value, float width, bool enabled)
+	void RenderSpawnOptionsLocked(const ProductEntry* entry)
 	{
-		const std::string selectedLabel = enabled ? FindOptionLabel(options, value) : "";
-		ImGui::BeginDisabled(!enabled);
-		ImGui::SetNextItemWidth(width);
-		if (ImGui::BeginCombo(id, selectedLabel.empty() ? emptyLabel : selectedLabel.c_str(), ImGuiComboFlags_HeightLarge))
-		{
-			if (ImGui::Selectable(emptyLabel, value.empty()))
-			{
-				value.clear();
-			}
-			for (const AttributeOption& option : options)
-			{
-				ImGui::PushID(option.value.c_str());
-				if (option.hasColor)
-				{
-					const float size = ImGui::GetTextLineHeight();
-					ImGui::ColorButton("##swatch", option.color, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(size, size));
-					ImGui::SameLine();
-				}
-				if (ImGui::Selectable(option.label.c_str(), option.value == value))
-				{
-					value = option.value;
-				}
-				ImGui::PopID();
-			}
-			ImGui::EndCombo();
-		}
-		ImGui::EndDisabled();
-	}
-
-	void RenderSpawnOptions()
-	{
-		std::lock_guard<std::mutex> lock(g_itemsMutex);
-		const ProductEntry* entry = FindCatalogEntryLocked(g_selectedItemId);
 		const bool paintable = entry && entry->paintable;
-
 		std::vector<AttributeOption> editions;
 		for (const AttributeOption& option : g_editionOptions)
 		{
@@ -1823,15 +1784,42 @@ namespace
 			}
 		}
 
-		const float spacing = ImGui::GetStyle().ItemSpacing.x;
-		const float width = (ImGui::GetContentRegionAvail().x - spacing * 3.0f) * 0.25f;
-		RenderOptionCombo("##spawn_paint", paintable ? "No paint" : "Not paintable", g_paintOptions, g_spawnOptions.paint, width, paintable);
-		ImGui::SameLine();
-		RenderOptionCombo("##spawn_cert", "No certification", g_certificationOptions, g_spawnOptions.certification, width, true);
-		ImGui::SameLine();
-		RenderOptionCombo("##spawn_quality", "Default rarity", kQualityOptions, g_spawnOptions.quality, width, true);
-		ImGui::SameLine();
-		RenderOptionCombo("##spawn_edition", editions.empty() ? "No editions" : "Standard edition", editions, g_spawnOptions.edition, width, !editions.empty());
+		RenderOptionDropdown("Paint", paintable ? "None" : "Not paintable", g_paintOptions, g_spawnOptions.paint, paintable);
+		RenderOptionDropdown("Certification", "None", g_certificationOptions, g_spawnOptions.certification, true);
+		RenderOptionDropdown("Rarity", "Default", kQualityOptions, g_spawnOptions.quality, true);
+		RenderOptionDropdown("Edition", editions.empty() ? "No editions" : "Standard", editions, g_spawnOptions.edition, !editions.empty());
+	}
+
+	struct SpawnerLayout
+	{
+		float listWidth = 0.0f;
+		float listHeight = 0.0f;
+		ImVec2 panelSize{};
+	};
+
+	SpawnerLayout BeginSpawnerPage()
+	{
+		constexpr float panelWidth = 226.0f;
+		constexpr float gap = 14.0f;
+		constexpr float minHeight = 402.0f;
+		constexpr float statusHeight = 30.0f;
+
+		ImGui::Dummy(ImVec2(0.0f, 0.0f));
+		const ImVec2 avail = ImGui::GetContentRegionAvail();
+		SpawnerLayout layout;
+		layout.panelSize = ImVec2(panelWidth, (avail.y - 4.0f > minHeight) ? avail.y - 4.0f : minHeight);
+		layout.listWidth = avail.x - panelWidth - gap;
+		layout.listHeight = layout.panelSize.y - statusHeight;
+		return layout;
+	}
+
+	bool RenderSpawnButton(float panelHeight, bool enabled)
+	{
+		ImGui::SetCursorPosY(panelHeight - Widgets::kPanelPadding - 38.0f);
+		ImGui::BeginDisabled(!enabled);
+		const bool clicked = Widgets::PrimaryButton("Spawn");
+		ImGui::EndDisabled();
+		return clicked;
 	}
 
 	void OnInteractionTickPre(PreEvent&)
@@ -1880,7 +1868,6 @@ void ItemsMod::Initialize()
 	{
 		std::lock_guard<std::mutex> lock(g_itemsMutex);
 		g_unloading.store(false);
-		g_activeMode = SpawnerMode::Items;
 
 		g_catalog.clear();
 		g_catalogBuilt = false;
@@ -1944,270 +1931,241 @@ bool ItemsMod::IsRestorePending()
 	return false;
 }
 
-void ItemsMod::RenderSection()
+void ItemsMod::RenderItemsTab()
 {
-	const ImGuiStyle& style = ImGui::GetStyle();
-	const float availH = ImGui::GetContentRegionAvail().y;
-	float cardH = availH * 0.50f;
-	if (cardH < 215.0f)
-	{
-		cardH = 215.0f;
-	}
-	if (cardH > 340.0f)
-	{
-		cardH = 340.0f;
-	}
-	cardH += ImGui::GetFrameHeightWithSpacing();
+	const bool enterPressed = Widgets::SearchBox("##item_search", "Search items by name, slot or ID", g_itemSearchInput, sizeof(g_itemSearchInput));
 
-	SpawnerMode modeCopy = SpawnerMode::Items;
+	std::vector<ItemMatchRow> rows;
+	int32_t selectedId = 0;
+	bool catalogReady = false;
+	std::string status;
+	bool statusIsError = false;
+
 	{
 		std::lock_guard<std::mutex> lock(g_itemsMutex);
-		modeCopy = g_activeMode;
+		const std::string currentQuery(g_itemSearchInput);
+		const bool queryChanged = (!g_itemFilterInitialized || currentQuery != g_lastItemQuery);
+		const bool catalogChanged = (g_catalogVersion != g_lastCatalogVersion);
+
+		if (g_catalogBuilt && (queryChanged || catalogChanged))
+		{
+			RebuildFilteredItemsLocked(currentQuery, queryChanged);
+			g_lastItemQuery = currentQuery;
+			g_lastCatalogVersion = g_catalogVersion;
+			g_itemFilterInitialized = true;
+		}
+
+		rows = g_filteredItems;
+		selectedId = g_selectedItemId;
+		catalogReady = g_catalogBuilt;
+		status = BuildStatusLocked(false, catalogReady, g_totalItemMatches);
+		statusIsError = g_statusIsError && !g_statusIsTitle;
 	}
 
-	const char* cardTitle = (modeCopy == SpawnerMode::Titles) ? "Title Spawner" : "Item Spawner";
-	if (GUIComponent::BeginCard("##loadout_spawner", cardTitle, 0.0f, cardH))
+	int32_t spawnId = 0;
+	const SpawnerLayout layout = BeginSpawnerPage();
+
+	ImGui::BeginGroup();
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+	if (ImGui::BeginChild("##item_matches", ImVec2(layout.listWidth, layout.listHeight)))
 	{
-		const float modeBtnW = 58.0f;
-		const float spawnBtnW = 84.0f;
-		const float fixedW = (modeBtnW * 2.0f) + spawnBtnW + (style.ItemSpacing.x * 3.0f);
-		const float availW = ImGui::GetContentRegionAvail().x;
-		const float inputW = (availW - fixedW > 110.0f) ? (availW - fixedW) : 110.0f;
-
-		if (RenderModeSwitchButton("Items", modeCopy == SpawnerMode::Items, modeBtnW))
+		if (rows.empty())
 		{
-			std::lock_guard<std::mutex> lock(g_itemsMutex);
-			g_activeMode = SpawnerMode::Items;
-			modeCopy = SpawnerMode::Items;
+			Widgets::MutedText(catalogReady ? "No matching items" : "Loading items...");
 		}
-		ImGui::SameLine();
-		if (RenderModeSwitchButton("Titles", modeCopy == SpawnerMode::Titles, modeBtnW))
+		for (const ItemMatchRow& row : rows)
 		{
-			std::lock_guard<std::mutex> lock(g_itemsMutex);
-			g_activeMode = SpawnerMode::Titles;
-			modeCopy = SpawnerMode::Titles;
-		}
-		ImGui::SameLine();
-
-		const bool isTitles = (modeCopy == SpawnerMode::Titles);
-		char* searchBuf = isTitles ? g_titleSearchInput : g_itemSearchInput;
-		const size_t searchCap = isTitles ? sizeof(g_titleSearchInput) : sizeof(g_itemSearchInput);
-		const char* hint = isTitles ? "search title text or id (e.g. rlcs, developer)" : "search item name or id (e.g. gold rush, 32)";
-
-		ImGui::PushItemWidth(inputW);
-		const bool enterPressed = ImGui::InputTextWithHint(
-			isTitles ? "##title_search" : "##item_search",
-			hint,
-			searchBuf,
-			searchCap,
-			ImGuiInputTextFlags_EnterReturnsTrue);
-		ImGui::PopItemWidth();
-
-		ImGui::SameLine();
-		const bool spawnClicked = ImGui::Button("Spawn", ImVec2(spawnBtnW, 0.0f));
-
-		if (!isTitles)
-		{
-			RenderSpawnOptions();
-		}
-
-		const float footerReserve = ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
-		const float listAvailH = ImGui::GetContentRegionAvail().y - footerReserve;
-		const float listH = (listAvailH > 110.0f) ? listAvailH : 110.0f;
-
-		if (!isTitles)
-		{
-			std::vector<ItemMatchRow> rowsCopy;
-			size_t totalMatchesCopy = 0;
-			int32_t selectedIdCopy = 0;
-			bool catalogReady = false;
-			std::string statusCopy;
-			bool statusErrCopy = false;
-
+			ImGui::PushID(row.id);
+			if (Widgets::ListRow("##row", row.name.c_str(), row.slot.c_str(), row.id == selectedId))
 			{
+				selectedId = row.id;
 				std::lock_guard<std::mutex> lock(g_itemsMutex);
-				const std::string currentQuery(g_itemSearchInput);
-				const bool queryChanged = (!g_itemFilterInitialized || currentQuery != g_lastItemQuery);
-				const bool catalogChanged = (g_catalogVersion != g_lastCatalogVersion);
-
-				if (g_catalogBuilt && (queryChanged || catalogChanged))
-				{
-					RebuildFilteredItemsLocked(currentQuery, queryChanged);
-					g_lastItemQuery = currentQuery;
-					g_lastCatalogVersion = g_catalogVersion;
-					g_itemFilterInitialized = true;
-				}
-
-				rowsCopy = g_filteredItems;
-				totalMatchesCopy = g_totalItemMatches;
-				selectedIdCopy = g_selectedItemId;
-				catalogReady = g_catalogBuilt;
-				statusCopy = g_statusText;
-				statusErrCopy = g_statusIsError;
+				g_selectedItemId = row.id;
 			}
-
-			int32_t spawnId = 0;
-			if (enterPressed || spawnClicked)
+			if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
 			{
-				int32_t parsedId = 0;
-				const size_t len = std::strlen(g_itemSearchInput);
-				if (ParsePositiveInt(g_itemSearchInput, len, parsedId))
-				{
-					spawnId = parsedId;
-				}
-				else if (selectedIdCopy > 0)
-				{
-					spawnId = selectedIdCopy;
-				}
-				else if (!rowsCopy.empty())
-				{
-					spawnId = rowsCopy.front().id;
-				}
+				spawnId = row.id;
 			}
-
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
-			if (ImGui::BeginChild("##item_matches", ImVec2(0.0f, listH), true))
-			{
-				if (!catalogReady)
-				{
-					ImGui::TextDisabled("Loading product catalog...");
-				}
-				else if (rowsCopy.empty())
-				{
-					ImGui::TextDisabled("No matching items");
-				}
-				else
-				{
-					for (const ItemMatchRow& row : rowsCopy)
-					{
-						const bool selected = (row.id == selectedIdCopy);
-						if (ImGui::Selectable(row.label.c_str(), selected))
-						{
-							selectedIdCopy = row.id;
-							std::lock_guard<std::mutex> lock(g_itemsMutex);
-							g_selectedItemId = row.id;
-						}
-						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-						{
-							spawnId = row.id;
-						}
-					}
-				}
-			}
-			ImGui::EndChild();
-			ImGui::PopStyleVar(2);
-
-			RenderStatusFooter(statusCopy, statusErrCopy, catalogReady, totalMatchesCopy);
-
-			if (spawnId > 0)
-			{
-				std::lock_guard<std::mutex> lock(g_itemsMutex);
-				if (!g_unloading.load())
-				{
-					g_pendingProductId = spawnId;
-					g_pendingSpawnOptions = g_spawnOptions;
-					g_selectedItemId = spawnId;
-					g_itemSpawnRequested = true;
-					g_statusText = "Spawning...";
-					g_statusIsError = false;
-				}
-			}
-		}
-		else
-		{
-			std::vector<TitleMatchRow> rowsCopy;
-			size_t totalMatchesCopy = 0;
-			std::string selectedIdCopy;
-			bool catalogReady = false;
-			std::string statusCopy;
-			bool statusErrCopy = false;
-
-			{
-				std::lock_guard<std::mutex> lock(g_itemsMutex);
-				const std::string currentQuery(g_titleSearchInput);
-				const bool queryChanged = (!g_titleFilterInitialized || currentQuery != g_lastTitleQuery);
-				const bool catalogChanged = (g_titleCatalogVersion != g_lastTitleCatalogVersion);
-
-				if (g_titleCatalogBuilt && (queryChanged || catalogChanged))
-				{
-					RebuildFilteredTitlesLocked(currentQuery, queryChanged);
-					g_lastTitleQuery = currentQuery;
-					g_lastTitleCatalogVersion = g_titleCatalogVersion;
-					g_titleFilterInitialized = true;
-				}
-
-				rowsCopy = g_filteredTitles;
-				totalMatchesCopy = g_totalTitleMatches;
-				selectedIdCopy = g_selectedTitleId;
-				catalogReady = g_titleCatalogBuilt;
-				statusCopy = g_statusText;
-				statusErrCopy = g_statusIsError;
-			}
-
-			std::string spawnTitleId;
-			if (enterPressed || spawnClicked)
-			{
-				if (!selectedIdCopy.empty())
-				{
-					spawnTitleId = selectedIdCopy;
-				}
-				else if (!rowsCopy.empty())
-				{
-					spawnTitleId = rowsCopy.front().id;
-				}
-			}
-
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
-			if (ImGui::BeginChild("##title_matches", ImVec2(0.0f, listH), true))
-			{
-				if (!catalogReady)
-				{
-					ImGui::TextDisabled("Loading title catalog...");
-				}
-				else if (rowsCopy.empty())
-				{
-					ImGui::TextDisabled("No matching titles");
-				}
-				else
-				{
-					for (const TitleMatchRow& row : rowsCopy)
-					{
-						const bool selected = (row.id == selectedIdCopy);
-						ImGui::PushID(row.id.c_str());
-						if (ImGui::Selectable(row.label.c_str(), selected))
-						{
-							selectedIdCopy = row.id;
-							std::lock_guard<std::mutex> lock(g_itemsMutex);
-							g_selectedTitleId = row.id;
-						}
-						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
-						{
-							spawnTitleId = row.id;
-						}
-						ImGui::PopID();
-					}
-				}
-			}
-			ImGui::EndChild();
-			ImGui::PopStyleVar(2);
-
-			RenderStatusFooter(statusCopy, statusErrCopy, catalogReady, totalMatchesCopy);
-
-			if (!spawnTitleId.empty())
-			{
-				std::lock_guard<std::mutex> lock(g_itemsMutex);
-				if (!g_unloading.load())
-				{
-					g_pendingTitleId = spawnTitleId;
-					g_selectedTitleId = spawnTitleId;
-					g_titleSpawnRequested = true;
-					g_statusText = "Spawning title...";
-					g_statusIsError = false;
-				}
-			}
+			ImGui::PopID();
 		}
 	}
-	GUIComponent::EndCard();
+	ImGui::EndChild();
+	ImGui::Dummy(ImVec2(0.0f, 9.0f));
+	if (ImGui::BeginChild("##item_status", ImVec2(layout.listWidth, 18.0f)))
+	{
+		Widgets::StatusText(status.c_str(), statusIsError);
+	}
+	ImGui::EndChild();
+	ImGui::PopStyleVar();
+	ImGui::EndGroup();
+
+	ImGui::SameLine(0.0f, 14.0f);
+
+	bool spawnClicked = false;
+	if (Widgets::BeginFixedPanel("##item_options", layout.panelSize))
+	{
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			const ProductEntry* entry = FindCatalogEntryLocked(selectedId);
+			const std::string detail = entry ? (entry->slot.empty() ? "" : entry->slot + "  ") + "#" + std::to_string(entry->id) : "Pick one from the list";
+			Widgets::PanelHeading(entry ? entry->name.c_str() : "No item", detail.c_str());
+			RenderSpawnOptionsLocked(entry);
+		}
+		spawnClicked = RenderSpawnButton(layout.panelSize.y, catalogReady);
+	}
+	Widgets::EndPanel();
+
+	if (enterPressed || spawnClicked)
+	{
+		int32_t parsedId = 0;
+		if (enterPressed && ParsePositiveInt(g_itemSearchInput, std::strlen(g_itemSearchInput), parsedId))
+		{
+			spawnId = parsedId;
+		}
+		else if (selectedId > 0)
+		{
+			spawnId = selectedId;
+		}
+		else if (!rows.empty())
+		{
+			spawnId = rows.front().id;
+		}
+	}
+
+	if (spawnId > 0)
+	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		if (!g_unloading.load())
+		{
+			g_pendingProductId = spawnId;
+			g_pendingSpawnOptions = g_spawnOptions;
+			g_selectedItemId = spawnId;
+			g_itemSpawnRequested = true;
+			g_statusText = "Spawning...";
+			g_statusIsError = false;
+			g_statusIsTitle = false;
+		}
+	}
+}
+
+void ItemsMod::RenderTitlesTab()
+{
+	const bool enterPressed = Widgets::SearchBox("##title_search", "Search titles by text or ID", g_titleSearchInput, sizeof(g_titleSearchInput));
+
+	std::vector<TitleMatchRow> rows;
+	std::string selectedId;
+	std::string selectedText;
+	std::string selectedCategory;
+	bool catalogReady = false;
+	std::string status;
+	bool statusIsError = false;
+
+	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		const std::string currentQuery(g_titleSearchInput);
+		const bool queryChanged = (!g_titleFilterInitialized || currentQuery != g_lastTitleQuery);
+		const bool catalogChanged = (g_titleCatalogVersion != g_lastTitleCatalogVersion);
+
+		if (g_titleCatalogBuilt && (queryChanged || catalogChanged))
+		{
+			RebuildFilteredTitlesLocked(currentQuery, queryChanged);
+			g_lastTitleQuery = currentQuery;
+			g_lastTitleCatalogVersion = g_titleCatalogVersion;
+			g_titleFilterInitialized = true;
+		}
+
+		rows = g_filteredTitles;
+		selectedId = g_selectedTitleId;
+		for (const TitleEntry& entry : g_titleCatalog)
+		{
+			if (entry.id == selectedId)
+			{
+				selectedText = entry.text;
+				selectedCategory = entry.category;
+				break;
+			}
+		}
+		catalogReady = g_titleCatalogBuilt;
+		status = BuildStatusLocked(true, catalogReady, g_totalTitleMatches);
+		statusIsError = g_statusIsError && g_statusIsTitle;
+	}
+
+	std::string spawnId;
+	const SpawnerLayout layout = BeginSpawnerPage();
+
+	ImGui::BeginGroup();
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+	if (ImGui::BeginChild("##title_matches", ImVec2(layout.listWidth, layout.listHeight)))
+	{
+		if (rows.empty())
+		{
+			Widgets::MutedText(catalogReady ? "No matching titles" : "Loading titles...");
+		}
+		for (const TitleMatchRow& row : rows)
+		{
+			ImGui::PushID(row.id.c_str());
+			if (Widgets::ListRow("##row", row.text.c_str(), "", row.id == selectedId))
+			{
+				std::lock_guard<std::mutex> lock(g_itemsMutex);
+				g_selectedTitleId = row.id;
+			}
+			if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+			{
+				spawnId = row.id;
+			}
+			ImGui::PopID();
+		}
+	}
+	ImGui::EndChild();
+	ImGui::Dummy(ImVec2(0.0f, 9.0f));
+	if (ImGui::BeginChild("##title_status", ImVec2(layout.listWidth, 18.0f)))
+	{
+		Widgets::StatusText(status.c_str(), statusIsError);
+	}
+	ImGui::EndChild();
+	ImGui::PopStyleVar();
+	ImGui::EndGroup();
+
+	ImGui::SameLine(0.0f, 14.0f);
+
+	bool spawnClicked = false;
+	if (Widgets::BeginFixedPanel("##title_options", layout.panelSize))
+	{
+		Widgets::Title(selectedId.empty() ? "No title" : selectedText.c_str());
+		ImGui::Dummy(ImVec2(0.0f, 6.0f));
+		Widgets::MutedText(selectedId.empty() ? "Pick one from the list" : selectedId.c_str());
+		if (!selectedCategory.empty())
+		{
+			ImGui::Dummy(ImVec2(0.0f, 4.0f));
+			Widgets::MutedText(selectedCategory.c_str());
+		}
+		spawnClicked = RenderSpawnButton(layout.panelSize.y, catalogReady);
+	}
+	Widgets::EndPanel();
+
+	if (enterPressed || spawnClicked)
+	{
+		if (!selectedId.empty())
+		{
+			spawnId = selectedId;
+		}
+		else if (!rows.empty())
+		{
+			spawnId = rows.front().id;
+		}
+	}
+
+	if (!spawnId.empty())
+	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		if (!g_unloading.load())
+		{
+			g_pendingTitleId = spawnId;
+			g_selectedTitleId = spawnId;
+			g_titleSpawnRequested = true;
+			g_statusText = "Spawning title...";
+			g_statusIsError = false;
+			g_statusIsTitle = true;
+		}
+	}
 }

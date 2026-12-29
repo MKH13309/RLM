@@ -1,6 +1,7 @@
 #include "Car.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include "../../Components/Components/Widgets.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -49,16 +50,19 @@ namespace
 		const char* format;
 	};
 
-	constexpr SliderSpec kCarSliders[] =
+	constexpr SliderSpec kWheelSliders[] =
 	{
 		{ "Suspension",  &CarVisualSettings::suspension, -60.0f,  120.0f, "%.0f" },
 		{ "Wheel Size",  &CarVisualSettings::wheelScale,  0.10f,    3.5f, "%.2fx" },
-		{ "Wheel Tilt",  &CarVisualSettings::camberDeg,  -60.0f,   60.0f, "%.1f" },
+		{ "Wheel Tilt",  &CarVisualSettings::camberDeg,  -60.0f,   60.0f, "%.1f\xC2\xB0" }
+	};
+
+	constexpr SliderSpec kBodySliders[] =
+	{
 		{ "Car Scale",   &CarVisualSettings::carScale,    0.25f,    2.5f, "%.2fx" },
-		{ "Spin Speed",  &CarVisualSettings::spinSpeed,  30.0f, 2160.0f, "%.0f deg/s" },
-		{ "Yaw",         &CarVisualSettings::yawDeg,    -180.0f,  180.0f, "%.0f" },
-		{ "Pitch",       &CarVisualSettings::pitchDeg,  -180.0f,  180.0f, "%.0f" },
-		{ "Roll",        &CarVisualSettings::rollDeg,   -180.0f,  180.0f, "%.0f" }
+		{ "Yaw",         &CarVisualSettings::yawDeg,    -180.0f,  180.0f, "%.0f\xC2\xB0" },
+		{ "Pitch",       &CarVisualSettings::pitchDeg,  -180.0f,  180.0f, "%.0f\xC2\xB0" },
+		{ "Roll",        &CarVisualSettings::rollDeg,   -180.0f,  180.0f, "%.0f\xC2\xB0" }
 	};
 
 	std::mutex g_carMutex;
@@ -883,43 +887,38 @@ void CarMod::RenderTab()
 	bool changed = false;
 	bool triggerReset = false;
 
-	const float leftW = GUIComponent::HalfColumnWidth();
+	const Widgets::HeaderResult header = Widgets::PageHeader("Car", &uiState.enabled);
+	changed |= header.toggled;
+	triggerReset = header.reset;
 
-	if (GUIComponent::BeginCard("##car_opts", "Options", leftW, 0.0f))
+	if (Widgets::BeginPanel("##car_options", "Options", 2))
 	{
-		changed |= ImGui::Checkbox("Enable", &uiState.enabled);
-		ImGui::Separator();
-		changed |= ImGui::Checkbox("180 Flip", &uiState.turn180);
-		changed |= ImGui::Checkbox("Hide Wheels", &uiState.hideWheels);
-		changed |= ImGui::Checkbox("Spin", &uiState.spinCar);
-		ImGui::Separator();
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(85.0f));
-		changed |= ImGui::SliderFloat("Spin Speed", &uiState.spinSpeed, 30.0f, 2160.0f, "%.0f deg/s");
-		ImGui::PopItemWidth();
-		ImGui::Separator();
-		ImGui::Spacing();
-		if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
+		changed |= Widgets::Checkbox("180 Flip", &uiState.turn180);
+		Widgets::NextColumn(1, 3);
+		changed |= Widgets::Checkbox("Hide Wheels", &uiState.hideWheels);
+		Widgets::NextColumn(2, 3);
+		changed |= Widgets::Checkbox("Spin", &uiState.spinCar);
+		changed |= Widgets::Slider("Spin Speed", &uiState.spinSpeed, 30.0f, 2160.0f, "%.0f\xC2\xB0/s");
+	}
+	Widgets::EndPanel();
+
+	if (Widgets::BeginPanel("##car_wheels", "Wheels", 3))
+	{
+		for (const SliderSpec& spec : kWheelSliders)
 		{
-			triggerReset = true;
+			changed |= Widgets::Slider(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
 		}
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
 
-	ImGui::SameLine();
-
-	if (GUIComponent::BeginCard("##car_transform", "Transform & Stance", 0.0f, 0.0f))
+	if (Widgets::BeginPanel("##car_body", "Body", 4))
 	{
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(90.0f));
-		for (const SliderSpec& spec : kCarSliders)
+		for (const SliderSpec& spec : kBodySliders)
 		{
-			if (spec.member != &CarVisualSettings::spinSpeed)
-			{
-				changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
-			}
+			changed |= Widgets::Slider(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
 		}
-		ImGui::PopItemWidth();
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
 
 	if (changed || triggerReset)
 	{

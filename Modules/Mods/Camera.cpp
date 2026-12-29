@@ -1,6 +1,7 @@
 #include "Camera.hpp"
 #include "../../Components/Includes.hpp"
 #include "../../ImGui/imgui.h"
+#include "../../Components/Components/Widgets.hpp"
 #include <atomic>
 #include <mutex>
 
@@ -473,51 +474,38 @@ void CameraMod::RenderTab()
 	bool triggerReset = false;
 	bool triggerSync = false;
 
-	const float leftW = GUIComponent::HalfColumnWidth();
+	const Widgets::HeaderResult header = Widgets::PageHeader("Camera", &uiState.enabled, hasProfile);
+	changed |= header.toggled;
+	triggerReset = header.reset;
+	triggerSync = header.sync;
 
-	if (GUIComponent::BeginCard("##cam_ctrl", "Control", leftW, 0.0f))
+	const auto renderSliders = [&](size_t first, size_t count)
 	{
-		changed |= ImGui::Checkbox("Override", &uiState.enabled);
-		changed |= ImGui::Checkbox("Lock FOV", &uiState.lockFov);
-		ImGui::Separator();
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(45.0f));
-		changed |= ImGui::SliderFloat("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
-		ImGui::PopItemWidth();
-		ImGui::Separator();
-		ImGui::Spacing();
-
-		if (hasProfile)
+		for (size_t i = first; i < first + count; ++i)
 		{
-			const float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-			if (ImGui::Button("Reset", ImVec2(btnW, 26.0f)))
-			{
-				triggerReset = true;
-			}
-			ImGui::SameLine();
-			if (ImGui::Button("Sync", ImVec2(-1.0f, 26.0f)))
-			{
-				triggerSync = true;
-			}
+			const SliderSpec& spec = kCameraSliders[i];
+			changed |= Widgets::Slider(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
 		}
-		else if (ImGui::Button("Reset", ImVec2(-1.0f, 26.0f)))
-		{
-			triggerReset = true;
-		}
-	}
-	GUIComponent::EndCard();
+	};
 
-	ImGui::SameLine();
-
-	if (GUIComponent::BeginCard("##cam_profile", "Camera Profile", 0.0f, 0.0f))
+	if (Widgets::BeginPanel("##cam_fov", "Field of view", 2))
 	{
-		ImGui::PushItemWidth(GUIComponent::SliderWidth(115.0f));
-		for (const SliderSpec& spec : kCameraSliders)
-		{
-			changed |= ImGui::SliderFloat(spec.label, &(uiState.*(spec.member)), spec.minVal, spec.maxVal, spec.format);
-		}
-		ImGui::PopItemWidth();
+		changed |= Widgets::Slider("FOV", &uiState.fov, 50.0f, 160.0f, "%.1f");
+		changed |= Widgets::Checkbox("Lock FOV", &uiState.lockFov);
 	}
-	GUIComponent::EndCard();
+	Widgets::EndPanel();
+
+	if (Widgets::BeginPanel("##cam_view", "View", 3))
+	{
+		renderSliders(0, 3);
+	}
+	Widgets::EndPanel();
+
+	if (Widgets::BeginPanel("##cam_movement", "Movement", 3))
+	{
+		renderSliders(3, 3);
+	}
+	Widgets::EndPanel();
 
 	if (changed || triggerReset || triggerSync)
 	{
