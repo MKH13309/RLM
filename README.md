@@ -1,6 +1,6 @@
 # RLM (Rocket League Mod)
 
-A custom C++20 internal mod base I built for **Rocket League** (64-bit UE3 / DX11) with Qwen4 35B A3B as co-writer, featuring an updated Rocket League SDK (`RLSDK`), dynamic PE `.data` `GNames`/`GObjects` discovery, `UObject::ProcessEvent` hooking, and an in-game ImGui overlay via Kiero (D3D11) + custom x64 MinHook trampoline support.
+A custom C++20 internal mod base I built for **Rocket League** (64-bit UE3 / DX11) with Qwen4 35B A3B and Muse Glimmer 1.5 30B (local) as co-writers, featuring an updated Rocket League SDK (`RLSDK`), dynamic PE `.data` `GNames`/`GObjects` discovery, `UObject::ProcessEvent` hooking, and an in-game ImGui overlay via Kiero (D3D11) + custom x64 MinHook trampoline support.
 
 ## v1.0.0 Scope
 
@@ -13,7 +13,7 @@ A custom C++20 internal mod base I built for **Rocket League** (64-bit UE3 / DX1
 
 ## Credits
 
-I am the developer of this project, with **Qwen4 35B A3B** as co-writer.
+I am the developer of this project, with **Qwen4 35B A3B** and **Muse Glimmer 1.5 30B** (local) as co-writers.
 
 ## Building (MinGW Cross-Compile on Linux)
 

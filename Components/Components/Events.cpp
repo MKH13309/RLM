@@ -210,7 +210,6 @@ void EventsComponent::DetachDetour()
 		}
 		MH_DisableHook(MH_ALL_HOOKS);
 		Detoured = false;
-		ProcessEvent = nullptr;
 	}
 }
 

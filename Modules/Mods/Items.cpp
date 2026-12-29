@@ -6,11 +6,14 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -29,6 +32,24 @@ namespace
 		std::string slot;
 		std::string displayLabel;
 		std::string searchLower;
+		bool paintable = false;
+		std::vector<std::string> editionIds;
+	};
+
+	struct AttributeOption
+	{
+		std::string value;
+		std::string label;
+		bool hasColor = false;
+		ImVec4 color{};
+	};
+
+	struct SpawnOptions
+	{
+		std::string paint;
+		std::string certification;
+		std::string quality;
+		std::string edition;
 	};
 
 	struct TitleEntry
@@ -64,6 +85,37 @@ namespace
 	constexpr size_t kMaxVisibleMatches = 120;
 	constexpr uint32_t kFuncNativeFlag = 0x400;
 	constexpr int32_t kDefaultPlayerTitleProductId = 3036;
+	constexpr int32_t kCertificationRankCount = 10;
+
+	const std::vector<AttributeOption> kQualityOptions = {
+		{ "Uncommon", "Uncommon" },
+		{ "Rare", "Rare" },
+		{ "VeryRare", "Very Rare" },
+		{ "Import", "Import" },
+		{ "Exotic", "Exotic" },
+		{ "BlackMarket", "Black Market" },
+		{ "Premium", "Premium" },
+		{ "Limited", "Limited" },
+		{ "Legacy", "Legacy" }
+	};
+
+	const std::unordered_map<std::string, std::string> kCertificationNames = {
+		{ "AerialGoals", "Aviator" },
+		{ "Assists", "Playmaker" },
+		{ "BackwardsGoals", "Show-Off" },
+		{ "BicycleGoals", "Acrobat" },
+		{ "Centers", "Tactician" },
+		{ "Clears", "Sweeper" },
+		{ "EpicSaves", "Guardian" },
+		{ "Goals", "Scorer" },
+		{ "Juggles", "Juggler" },
+		{ "LongGoals", "Sniper" },
+		{ "MVPs", "Paragon" },
+		{ "Saves", "Goalkeeper" },
+		{ "ShotsOnGoal", "Striker" },
+		{ "TurtleGoals", "Turtle" },
+		{ "Wins", "Victor" }
+	};
 
 	std::mutex g_itemsMutex;
 	std::atomic<bool> g_unloading{ false };
@@ -83,6 +135,11 @@ namespace
 	size_t g_totalItemMatches = 0;
 	int32_t g_selectedItemId = 32;
 
+	std::vector<AttributeOption> g_paintOptions;
+	std::vector<AttributeOption> g_certificationOptions;
+	std::vector<AttributeOption> g_editionOptions;
+	SpawnOptions g_spawnOptions;
+
 	std::vector<TitleEntry> g_titleCatalog;
 	uint64_t g_titleCatalogVersion = 0;
 	bool g_titleCatalogBuilt = false;
@@ -97,6 +154,7 @@ namespace
 
 	bool g_itemSpawnRequested = false;
 	int32_t g_pendingProductId = 0;
+	SpawnOptions g_pendingSpawnOptions;
 	bool g_titleSpawnRequested = false;
 	std::string g_pendingTitleId;
 
@@ -526,6 +584,211 @@ namespace
 		return exact;
 	}
 
+	UGameData_TA* FindGameData(std::unordered_map<std::string, UProductStat_TA*>& statDefaults)
+	{
+		UClass* gameDataClass = Instances.FindStaticClass("Class TAGame.GameData_TA");
+		UClass* statClass = Instances.FindStaticClass("Class TAGame.ProductStat_TA");
+		TArray<UObject*>* objects = UObject::GObjObjects();
+		if (!gameDataClass || !statClass || !objects)
+		{
+			return nullptr;
+		}
+
+		UGameData_TA* gameData = nullptr;
+		const int32_t count = objects->size();
+		for (int32_t i = 0; i < count; ++i)
+		{
+			UObject* obj = objects->at(i);
+			if (!obj || (obj->ObjectFlags & RF_PendingKill) || !obj->Class)
+			{
+				continue;
+			}
+			if (obj->IsA(gameDataClass))
+			{
+				UGameData_TA* candidate = static_cast<UGameData_TA*>(obj);
+				if (IsValidUObject(candidate->PaintDB, false))
+				{
+					gameData = candidate;
+				}
+			}
+			else if (obj->IsA(statClass) && obj->GetName().rfind("Default__", 0) == 0)
+			{
+				statDefaults[obj->Class->GetName()] = static_cast<UProductStat_TA*>(obj);
+			}
+		}
+		return gameData;
+	}
+
+	std::vector<UProductSpecialEdition_TA*> BuildAttributeOptions()
+	{
+		std::vector<UProductSpecialEdition_TA*> editions;
+		std::unordered_map<std::string, UProductStat_TA*> statDefaults;
+		UGameData_TA* gameData = FindGameData(statDefaults);
+		if (!gameData)
+		{
+			return editions;
+		}
+
+		std::vector<AttributeOption> paintOptions;
+		const TArray<UProductPaint_TA*>& paints = gameData->PaintDB->Paints;
+		for (int32_t i = 1; i < paints.size(); ++i)
+		{
+			UProductPaint_TA* paint = paints.at(i);
+			const std::string label = IsValidUObject(paint, false) ? SafeReadFStringUtf8(paint->Label) : "";
+			if (!label.empty())
+			{
+				const FLinearColor& color = paint->Colors[0];
+				const auto toDisplay = [](float channel) { return std::pow(std::clamp(channel, 0.0f, 1.0f), 1.0f / 2.2f); };
+				paintOptions.push_back({ std::to_string(i), label, true, ImVec4(toDisplay(color.R), toDisplay(color.G), toDisplay(color.B), 1.0f) });
+			}
+		}
+
+		std::vector<AttributeOption> certificationOptions;
+		if (IsValidUObject(gameData->CertifiedStatDB, false))
+		{
+			const TArray<UCertifiedStat_TA*>& stats = gameData->CertifiedStatDB->Stats;
+			for (int32_t i = 1; i < stats.size(); ++i)
+			{
+				UCertifiedStat_TA* stat = stats.at(i);
+				if (!IsValidUObject(stat, false) || !IsValidUObject(stat->StatClass, false) || stat->RankThresholds.size() != kCertificationRankCount)
+				{
+					continue;
+				}
+				const auto statDefault = statDefaults.find(stat->StatClass->GetName());
+				std::string label = (statDefault != statDefaults.end()) ? SafeReadFStringUtf8(statDefault->second->Label) : stat->GetName();
+				const auto name = kCertificationNames.find(stat->GetName());
+				if (name != kCertificationNames.end())
+				{
+					label = name->second + " (" + label + ")";
+				}
+				certificationOptions.push_back({ std::to_string(i), label });
+			}
+		}
+
+		std::vector<AttributeOption> editionOptions;
+		if (IsValidUObject(gameData->SpecialEditionDB, false))
+		{
+			const TArray<UProductSpecialEdition_TA*>& source = gameData->SpecialEditionDB->SpecialEditions;
+			for (int32_t i = 0; i < source.size(); ++i)
+			{
+				UProductSpecialEdition_TA* edition = source.at(i);
+				editions.push_back(edition);
+				const std::string label = IsValidUObject(edition, false) ? SafeReadFStringUtf8(edition->Label) : "";
+				if (!label.empty())
+				{
+					editionOptions.push_back({ std::to_string(i), label });
+				}
+			}
+		}
+
+		Console.Write("[RLM Items] Indexed " + std::to_string(paintOptions.size()) + " paints, " + std::to_string(certificationOptions.size()) + " certifications, " + std::to_string(editionOptions.size()) + " editions.");
+
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		g_paintOptions = std::move(paintOptions);
+		g_certificationOptions = std::move(certificationOptions);
+		g_editionOptions = std::move(editionOptions);
+		return editions;
+	}
+
+	void ReadProductOptions(UProduct_TA* product, const std::vector<UProductSpecialEdition_TA*>& editions, ProductEntry& outEntry)
+	{
+		static UClass* paintClass = nullptr;
+		static UClass* editionClass = nullptr;
+		UClass* paintCls = GetCachedStaticClass(paintClass, "Class TAGame.ProductAttribute_PaintSettingsUpload_TA");
+		UClass* editionCls = GetCachedStaticClass(editionClass, "Class TAGame.ProductAttribute_SpecialEditionSettings_TA");
+
+		for (int32_t i = 0; i < product->Attributes.size(); ++i)
+		{
+			UProductAttribute_TA* attribute = product->Attributes.at(i);
+			if (!IsValidUObject(attribute, false))
+			{
+				continue;
+			}
+			if (attribute->Class == paintCls)
+			{
+				outEntry.paintable = true;
+			}
+			else if (attribute->Class == editionCls)
+			{
+				const auto& configs = static_cast<UProductAttribute_SpecialEditionSettings_TA*>(attribute)->Editions;
+				for (int32_t k = 0; k < configs.size(); ++k)
+				{
+					const auto found = std::find(editions.begin(), editions.end(), configs.at(k).SpecialEdition);
+					if (configs.at(k).SpecialEdition && found != editions.end())
+					{
+						outEntry.editionIds.push_back(std::to_string(found - editions.begin()));
+					}
+				}
+			}
+		}
+	}
+
+	const ProductEntry* FindCatalogEntryLocked(int32_t productId)
+	{
+		const auto it = std::lower_bound(g_catalog.begin(), g_catalog.end(), productId, [](const ProductEntry& entry, int32_t id)
+		{
+			return entry.id < id;
+		});
+		return (it != g_catalog.end() && it->id == productId) ? &*it : nullptr;
+	}
+
+	bool SupportsEdition(const ProductEntry& entry, const std::string& editionId)
+	{
+		return std::find(entry.editionIds.begin(), entry.editionIds.end(), editionId) != entry.editionIds.end();
+	}
+
+	std::string FindOptionLabel(const std::vector<AttributeOption>& options, const std::string& value)
+	{
+		for (const AttributeOption& option : options)
+		{
+			if (option.value == value)
+			{
+				return option.label;
+			}
+		}
+		return "";
+	}
+
+	class OnlineAttributeList
+	{
+	public:
+		void Add(const wchar_t* key, const std::string& value)
+		{
+			const FName name = value.empty() ? FName() : FindNameExactOrInsensitive(key);
+			if (!name.IsValid())
+			{
+				return;
+			}
+			values_.push_back(Utf8ToWide(value));
+			FOnlineProductAttribute attribute{};
+			attribute.Key = name;
+			attribute.Value = FString(values_.back().c_str());
+			attributes_.push_back(attribute);
+		}
+
+		void AttachTo(FOnlineProductData& data)
+		{
+			if (attributes_.empty())
+			{
+				return;
+			}
+			TArrayRawView view{};
+			view.data = attributes_.data();
+			view.count = static_cast<int32_t>(attributes_.size());
+			view.max = view.count;
+			std::memcpy(static_cast<void*>(&data.Attributes), &view, sizeof(view));
+		}
+
+		int32_t Count() const
+		{
+			return static_cast<int32_t>(attributes_.size());
+		}
+
+	private:
+		std::deque<std::wstring> values_;
+		std::vector<FOnlineProductAttribute> attributes_;
+	};
+
 	void TryBuildCatalog()
 	{
 		{
@@ -542,6 +805,7 @@ namespace
 			return;
 		}
 
+		const std::vector<UProductSpecialEdition_TA*> editions = BuildAttributeOptions();
 		const int32_t count = db->Products_New.size();
 		std::vector<ProductEntry> built;
 		built.reserve(static_cast<size_t>(count));
@@ -564,6 +828,7 @@ namespace
 			item.id = i;
 			item.name = name;
 			item.slot = ReadSlotName(entry);
+			ReadProductOptions(entry, editions, item);
 
 			if (!item.slot.empty())
 			{
@@ -1110,7 +1375,7 @@ namespace
 		bool alreadyOwned_ = false;
 	};
 
-	void SpawnProductById(int32_t productId)
+	void SpawnProductById(int32_t productId, SpawnOptions options)
 	{
 		if (productId <= 0)
 		{
@@ -1139,12 +1404,44 @@ namespace
 			return;
 		}
 
+		std::string optionText;
+		{
+			std::lock_guard<std::mutex> lock(g_itemsMutex);
+			const ProductEntry* entry = FindCatalogEntryLocked(productId);
+			if (!entry || !entry->paintable)
+			{
+				options.paint.clear();
+			}
+			if (!entry || !SupportsEdition(*entry, options.edition))
+			{
+				options.edition.clear();
+			}
+			for (const std::string& label : {
+				FindOptionLabel(g_paintOptions, options.paint),
+				FindOptionLabel(g_editionOptions, options.edition),
+				FindOptionLabel(g_certificationOptions, options.certification),
+				FindOptionLabel(kQualityOptions, options.quality) })
+			{
+				if (!label.empty())
+				{
+					optionText += (optionText.empty() ? "" : ", ") + label;
+				}
+			}
+		}
+
+		OnlineAttributeList attributes;
+		attributes.Add(L"Painted", options.paint);
+		attributes.Add(L"SpecialEdition", options.edition);
+		attributes.Add(L"Certified", options.certification);
+		attributes.Add(L"Quality", options.quality);
+
 		FOnlineProductData productData{};
 		productData.ProductID = productId;
 		productData.InstanceID = MakeInstanceId(productId);
 		productData.SeriesID = 0;
 		productData.TradeHold = 0;
 		productData.AddedTimestamp = CurrentUnixSeconds();
+		attributes.AttachTo(productData);
 
 		UOnlineProduct_TA* utilProduct = CallNativeCreateOnlineProduct(productData);
 		UGFxData_ContainerDrops_TA* drops = FindContainerDrops();
@@ -1196,9 +1493,9 @@ namespace
 
 		const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count();
 		const std::string itemName = ReadProductName(productDef, productId);
-		const std::string status = "Spawned: " + itemName + " (#" + std::to_string(productId) + ")";
+		const std::string status = "Spawned: " + itemName + " (#" + std::to_string(productId) + ")" + (optionText.empty() ? "" : " - " + optionText);
 		SetStatus(status, false);
-		Console.Write("[RLM Items] " + status + " (" + std::to_string(elapsedMs) + " ms)");
+		Console.Write("[RLM Items] " + status + " (attrs=" + std::to_string(onlineProduct->Attributes.size()) + "/" + std::to_string(attributes.Count()) + ", " + std::to_string(elapsedMs) + " ms)");
 	}
 
 	std::string ResolveTitleDisplayText(const std::string& titleId)
@@ -1480,6 +1777,63 @@ namespace
 		}
 	}
 
+	void RenderOptionCombo(const char* id, const char* emptyLabel, const std::vector<AttributeOption>& options, std::string& value, float width, bool enabled)
+	{
+		const std::string selectedLabel = enabled ? FindOptionLabel(options, value) : "";
+		ImGui::BeginDisabled(!enabled);
+		ImGui::SetNextItemWidth(width);
+		if (ImGui::BeginCombo(id, selectedLabel.empty() ? emptyLabel : selectedLabel.c_str(), ImGuiComboFlags_HeightLarge))
+		{
+			if (ImGui::Selectable(emptyLabel, value.empty()))
+			{
+				value.clear();
+			}
+			for (const AttributeOption& option : options)
+			{
+				ImGui::PushID(option.value.c_str());
+				if (option.hasColor)
+				{
+					const float size = ImGui::GetTextLineHeight();
+					ImGui::ColorButton("##swatch", option.color, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(size, size));
+					ImGui::SameLine();
+				}
+				if (ImGui::Selectable(option.label.c_str(), option.value == value))
+				{
+					value = option.value;
+				}
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::EndDisabled();
+	}
+
+	void RenderSpawnOptions()
+	{
+		std::lock_guard<std::mutex> lock(g_itemsMutex);
+		const ProductEntry* entry = FindCatalogEntryLocked(g_selectedItemId);
+		const bool paintable = entry && entry->paintable;
+
+		std::vector<AttributeOption> editions;
+		for (const AttributeOption& option : g_editionOptions)
+		{
+			if (entry && SupportsEdition(*entry, option.value))
+			{
+				editions.push_back(option);
+			}
+		}
+
+		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		const float width = (ImGui::GetContentRegionAvail().x - spacing * 3.0f) * 0.25f;
+		RenderOptionCombo("##spawn_paint", paintable ? "No paint" : "Not paintable", g_paintOptions, g_spawnOptions.paint, width, paintable);
+		ImGui::SameLine();
+		RenderOptionCombo("##spawn_cert", "No certification", g_certificationOptions, g_spawnOptions.certification, width, true);
+		ImGui::SameLine();
+		RenderOptionCombo("##spawn_quality", "Default rarity", kQualityOptions, g_spawnOptions.quality, width, true);
+		ImGui::SameLine();
+		RenderOptionCombo("##spawn_edition", editions.empty() ? "No editions" : "Standard edition", editions, g_spawnOptions.edition, width, !editions.empty());
+	}
+
 	void OnInteractionTickPre(PreEvent&)
 	{
 		if (g_unloading.load())
@@ -1491,12 +1845,14 @@ namespace
 		TryBuildTitleCatalog();
 
 		int32_t pendingItemId = 0;
+		SpawnOptions pendingOptions;
 		std::string pendingTitleId;
 		{
 			std::lock_guard<std::mutex> lock(g_itemsMutex);
 			if (g_itemSpawnRequested)
 			{
 				pendingItemId = g_pendingProductId;
+				pendingOptions = g_pendingSpawnOptions;
 				g_itemSpawnRequested = false;
 				g_pendingProductId = 0;
 			}
@@ -1510,7 +1866,7 @@ namespace
 
 		if (pendingItemId > 0)
 		{
-			SpawnProductById(pendingItemId);
+			SpawnProductById(pendingItemId, pendingOptions);
 		}
 		if (!pendingTitleId.empty())
 		{
@@ -1601,6 +1957,7 @@ void ItemsMod::RenderSection()
 	{
 		cardH = 340.0f;
 	}
+	cardH += ImGui::GetFrameHeightWithSpacing();
 
 	SpawnerMode modeCopy = SpawnerMode::Items;
 	{
@@ -1648,6 +2005,11 @@ void ItemsMod::RenderSection()
 
 		ImGui::SameLine();
 		const bool spawnClicked = ImGui::Button("Spawn", ImVec2(spawnBtnW, 0.0f));
+
+		if (!isTitles)
+		{
+			RenderSpawnOptions();
+		}
 
 		const float footerReserve = ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y;
 		const float listAvailH = ImGui::GetContentRegionAvail().y - footerReserve;
@@ -1744,6 +2106,7 @@ void ItemsMod::RenderSection()
 				if (!g_unloading.load())
 				{
 					g_pendingProductId = spawnId;
+					g_pendingSpawnOptions = g_spawnOptions;
 					g_selectedItemId = spawnId;
 					g_itemSpawnRequested = true;
 					g_statusText = "Spawning...";
