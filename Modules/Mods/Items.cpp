@@ -918,28 +918,9 @@ namespace
 		}
 	}
 
-	void RefreshPlayerTitlesUI(USaveData_TA* saveData, UOnlineProduct_TA* onlineProduct)
+	void CallUpdatePlayerTitles(UGFxData_PlayerTitles_TA* ptData)
 	{
-		UGFxData_PlayerTitles_TA* ptData = FindPlayerTitlesData();
-		if (!ptData)
-		{
-			return;
-		}
-
-		static UFunction* fnHandleNew = nullptr;
 		static UFunction* fnUpdate = nullptr;
-		FString emptyMsg(L"");
-
-		if (UFunction* fn = GetCachedStaticFunction(fnHandleNew, "Function TAGame.GFxData_PlayerTitles_TA.HandleNewOnlineProduct"))
-		{
-			UGFxData_PlayerTitles_TA_execHandleNewOnlineProduct_Params params;
-			std::memset(&params, 0, sizeof(params));
-			params.SaveData = saveData;
-			params.OnlineProduct = onlineProduct;
-			std::memcpy(&params.Message, &emptyMsg, sizeof(emptyMsg));
-			ptData->ProcessEvent(fn, &params, nullptr);
-		}
-
 		if (UFunction* fn = GetCachedStaticFunction(fnUpdate, "Function TAGame.GFxData_PlayerTitles_TA.UpdatePlayerTitles"))
 		{
 			UGFxData_PlayerTitles_TA_execUpdatePlayerTitles_Params params;
@@ -947,6 +928,187 @@ namespace
 			ptData->ProcessEvent(fn, &params, nullptr);
 		}
 	}
+
+	void* AllocateEngineBuffer(size_t bytes)
+	{
+		static UFunction* fnLocs = nullptr;
+		UFunction* fn = GetCachedStaticFunction(fnLocs, "Function Core.Object.Locs");
+		if (!fn)
+		{
+			return nullptr;
+		}
+
+		const std::wstring filler((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'a');
+		const FString source(filler.c_str());
+		UObject_execLocs_Params params;
+		std::memset(&params, 0, sizeof(params));
+		std::memcpy(&params.S, &source, sizeof(source));
+
+		fn->FunctionFlags |= kFuncNativeFlag;
+		UObject::StaticClass()->ProcessEvent(fn, &params, nullptr);
+
+		const wchar_t* buffer = params.ReturnValue.c_str();
+		if (!buffer || buffer == filler.c_str() || params.ReturnValue.length() != source.length())
+		{
+			return nullptr;
+		}
+		return const_cast<wchar_t*>(buffer);
+	}
+
+	class ScopedTitleInsert
+	{
+	public:
+		explicit ScopedTitleInsert(const std::string& titleId)
+		{
+			UGFxData_PlayerTitles_TA* ptData = FindPlayerTitlesData();
+			if (!ptData || ptData->PlayerTitles.size() <= 0 || !IsValidUObject(ptData->TitleConfig, false))
+			{
+				return;
+			}
+
+			UTitleConfig_X* cfg = ptData->TitleConfig;
+			int32_t configIndex = 0;
+			while (configIndex < cfg->Titles.size() && FormatTitleId(cfg->Titles.at(configIndex).Id) != titleId)
+			{
+				++configIndex;
+			}
+			if (configIndex >= cfg->Titles.size())
+			{
+				return;
+			}
+
+			ptData_ = ptData;
+			config_ = cfg;
+			titleName_ = cfg->Titles.at(configIndex).Id;
+			rowCount_ = ptData->PlayerTitles.size();
+			selectedIndex_ = ptData->SelectedTitle;
+			alreadyOwned_ = FindRow(ptData->PlayerTitles.data(), rowCount_) >= 0;
+
+			rows_ = static_cast<FPlayerTitleData*>(AllocateEngineBuffer(sizeof(FPlayerTitleData) * (rowCount_ + 1)));
+			if (rows_)
+			{
+				std::memcpy(static_cast<void*>(rows_), ptData->PlayerTitles.data(), sizeof(FPlayerTitleData) * rowCount_);
+				TArrayRawView emptied = ReadView(ptData->PlayerTitles);
+				emptied.count = 0;
+				WriteView(ptData->PlayerTitles, emptied);
+			}
+
+			originalTitles_ = ReadView(cfg->Titles);
+			TArrayRawView single{};
+			single.data = &cfg->Titles.at(configIndex);
+			single.count = 1;
+			single.max = 1;
+			WriteView(cfg->Titles, single);
+		}
+
+		~ScopedTitleInsert()
+		{
+			if (!ptData_)
+			{
+				return;
+			}
+
+			WriteView(config_->Titles, originalTitles_);
+			if (!rows_)
+			{
+				CallUpdatePlayerTitles(ptData_);
+				return;
+			}
+
+			const TArrayRawView built = ReadView(ptData_->PlayerTitles);
+			const FPlayerTitleData* builtRows = static_cast<const FPlayerTitleData*>(built.data);
+			const int32_t builtIndex = alreadyOwned_ ? -1 : FindRow(builtRows, built.count);
+			const int32_t insertAt = builtIndex >= 0 ? FindInsertIndex(builtRows[builtIndex]) : -1;
+
+			TArrayRawView merged{};
+			merged.data = rows_;
+			merged.count = rowCount_;
+			merged.max = rowCount_ + 1;
+			if (insertAt >= 0)
+			{
+				std::memmove(static_cast<void*>(rows_ + insertAt + 1), rows_ + insertAt, sizeof(FPlayerTitleData) * (rowCount_ - insertAt));
+				std::memcpy(static_cast<void*>(rows_ + insertAt), &builtRows[builtIndex], sizeof(FPlayerTitleData));
+				++merged.count;
+				if (selectedIndex_ >= insertAt)
+				{
+					++selectedIndex_;
+				}
+			}
+			WriteView(ptData_->PlayerTitles, merged);
+			ptData_->SelectedTitle = selectedIndex_;
+
+			if (!alreadyOwned_ && insertAt < 0)
+			{
+				CallUpdatePlayerTitles(ptData_);
+			}
+		}
+
+		ScopedTitleInsert(const ScopedTitleInsert&) = delete;
+		ScopedTitleInsert& operator=(const ScopedTitleInsert&) = delete;
+
+	private:
+		static TArrayRawView ReadView(const TArray<FPlayerTitleData>& source)
+		{
+			TArrayRawView view{};
+			std::memcpy(&view, &source, sizeof(view));
+			return view;
+		}
+
+		static void WriteView(TArray<FPlayerTitleData>& target, const TArrayRawView& view)
+		{
+			std::memcpy(static_cast<void*>(&target), &view, sizeof(view));
+		}
+
+		static bool SortsBefore(const FPlayerTitleData& a, const FPlayerTitleData& b)
+		{
+			if (a.SortPriority != b.SortPriority)
+			{
+				return a.SortPriority > b.SortPriority;
+			}
+			const wchar_t* textA = a.Text.empty() ? L"" : a.Text.c_str();
+			const wchar_t* textB = b.Text.empty() ? L"" : b.Text.c_str();
+			return std::wcscmp(textA, textB) < 0;
+		}
+
+		int32_t FindRow(const FPlayerTitleData* rows, int32_t count) const
+		{
+			for (int32_t i = 0; i < count; ++i)
+			{
+				if (rows[i].Id == titleName_)
+				{
+					return i;
+				}
+			}
+			return -1;
+		}
+
+		int32_t FindInsertIndex(const FPlayerTitleData& row) const
+		{
+			int32_t insertAt = -1;
+			for (int32_t i = 1; i < rowCount_; ++i)
+			{
+				if (std::memcmp(&rows_[i].Color, &row.Color, sizeof(row.Color)) != 0)
+				{
+					continue;
+				}
+				if (SortsBefore(row, rows_[i]))
+				{
+					return i;
+				}
+				insertAt = i + 1;
+			}
+			return insertAt;
+		}
+
+		UGFxData_PlayerTitles_TA* ptData_ = nullptr;
+		UTitleConfig_X* config_ = nullptr;
+		FPlayerTitleData* rows_ = nullptr;
+		TArrayRawView originalTitles_{};
+		FName titleName_{};
+		int32_t rowCount_ = 0;
+		int32_t selectedIndex_ = 0;
+		bool alreadyOwned_ = false;
+	};
 
 	void SpawnProductById(int32_t productId)
 	{
@@ -1132,8 +1294,10 @@ namespace
 		UClass* attrCls = GetCachedStaticClass(titleAttrCls, "Class TAGame.ProductAttribute_TitleID_TA");
 		const bool hasTitleAttr = attrCls && IsValidUObject(CallNativeGetAttribute(onlineProduct, attrCls), false);
 
-		GrantOnlineProduct(saveData, onlineProduct);
-		RefreshPlayerTitlesUI(saveData, onlineProduct);
+		{
+			ScopedTitleInsert titleInsert(titleId);
+			GrantOnlineProduct(saveData, onlineProduct);
+		}
 
 		const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count();
 		const std::string titleText = ResolveTitleDisplayText(titleId);
